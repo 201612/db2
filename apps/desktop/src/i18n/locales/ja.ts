@@ -3076,6 +3076,7 @@ export default withEnglishFallback({
     columnsAsXAxis: "列名を横軸に表示",
   },
   grid: {
+    savingBulkChanges: "{count} 件の変更を保存中",
     setTablePageSizeDefault: "このテーブルの既定値に設定",
     resetTablePageSizeDefault: "全体の既定値を使用",
     exportSelectedRowsScope: "選択行",
@@ -3699,6 +3700,7 @@ export default withEnglishFallback({
     layerPreviewSkipped: "{count} 件をスキップ",
     layerPreviewNoSupportedCrs: "プレビューできません: 座標系がないか対応していません",
     layerPreviewNoGeometryData: "プレビューできません: 有効なジオメトリデータがありません",
+    layerPreviewAttributeFilter: "属性値で絞り込む",
     layerPreviewLabel: "ラベル",
     layerPreviewExport: "画像を書き出す",
     layerPreviewMaximize: "最大化",
@@ -4723,8 +4725,8 @@ export default withEnglishFallback({
     x6aiSponsored: "20%オフクーポン",
     x6aiDescription:
       "x6.ai は、1 つのキーで Claude、GPT、Gemini、Grok などの 100 以上のモデル（中国の主要モデルを含む）に接続でき、キャッシュヒット率は最低 91% を保証します。クライアントはワンクリックでダウンロード・ログインでき、設定は不要です。月額 $5 からで、Alipay、Visa、Mastercard に対応しています。\n🎁 専用リンクから登録すると、20% オフと 10% オフのクーポンがもらえます。 カスタマーサービスに「dbx」とDMすると 1 ドル分を受け取れます。",
-    astraflowDescription: "UCloud の AstraFlow は、1 つの API キーで 200 以上の主要 AI モデルを利用できる、OpenAI API 互換のプラットフォームです。\n🎁 50元無料クレジット、[今すぐ受け取る](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)！",
-    astraflowSponsored: "50元無料クレジット",
+    astraflowDescription: "UCloud の AstraFlow は、1 つの API キーで 200 以上の主要 AI モデルを利用できる、OpenAI API 互換のプラットフォームです。\n🎁 25元無料クレジット、[今すぐ受け取る](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)！",
+    astraflowSponsored: "25元無料クレジット",
     packyapiSponsored: "$1相当の無料クレジット",
     packyapiDescription:
       "⚡ PackyCode は主要 AI モデルを中継する安定的な API サービスです。単一エンドポイント・単一キー、自動フェイルオーバー、Codex / Claude Code 専用の高速ルートを提供します。\n🎁 新規ユーザーには $1 の無料クレジットと初回チャージ割引。人民元 1:1 チャージで為替手数料なし、グループ割引は最大 80% オフ。",
@@ -7969,6 +7971,9 @@ export default withEnglishFallback({
         latencystats: "レイテンシ統計",
         cluster: "クラスター",
         keyspace: "キースペース",
+        throttling: "スロットリング",
+        clusterInfo: "クラスター情報",
+        scriptingEngines: "スクリプトエンジン",
       },
     },
     field: "フィールド",
@@ -8346,6 +8351,7 @@ export default withEnglishFallback({
     preserveQuotedBracedParameters: "シングルクォート文字列内のテンプレートプレースホルダーを保持する",
   },
   transfer: {
+    preparingReview: "転送計画を準備中",
     reviewBeforeStart: "「転送開始」で転送内容を確認できます。データの書き込みは確認後に始まります。",
     log: {
       title: "実行ログ",
@@ -10173,6 +10179,8 @@ export default withEnglishFallback({
     sidebarObjectInfoModeHidden: "表示しない",
     sidebarAllowHorizontalScroll: "サイドバーの横スクロールを許可",
     sidebarAllowHorizontalScrollDescription: "サイドバーの横スクロールを許可して、長いテーブル、ビュー、コレクション名を完全に表示します。",
+    sidebarShowGroupConnectionCounts: "サイドバーのグループに接続数を表示",
+    sidebarShowGroupConnectionCountsDescription: "サブグループを含む接続数を表示します。件数はサイドバーの現在のフィルターに従います。",
     sidebarShowConnectionEndpoints: "接続名の後にサーバーとアカウントを表示",
     sidebarShowConnectionEndpointsDescription: "サイドバーの接続名の後に「サーバー:ポート{'@'}アカウント」を表示し、接続を区別しやすくします。",
     sidebarHoverEnabled: "画面端のホバーでサイドバーを自動展開",
@@ -10518,7 +10526,7 @@ export default withEnglishFallback({
     redisScanPageSizeDescription: "キー参照時のRedis SCANページあたりの要求キー数。",
     redisScanPageSizeOption: "{count}キー",
     redisValuePreviewLimit: "値のプレビュー上限",
-    redisValuePreviewLimitDescription: "エディターに読み込む String と Bitmap 値の最大サイズ。既定値は 64 KiB、範囲は 1～65536 KiB（64 MiB）です。上限を超える値は全体をダウンロードできます。変更すると、未保存の編集がない詳細が更新されます。",
+    redisValuePreviewLimitDescription: "エディターに読み込む String と Bitmap 値の最大サイズ。既定値は 1 MiB、範囲は 1～65536 KiB（64 MiB）です。上限を超える値は全体をダウンロードできます。変更すると、未保存の編集がない詳細が更新されます。",
     redisDatabaseDisplayLimit: "Redis データベース一覧の上限",
     redisDatabaseDisplayLimitDescription: "Redis 接続のみに適用: サイドバーに一度に表示するデータベースの最大数。残りは「もっと読み込む」で表示できます。",
     redisDatabaseDisplayLimitOption: "{count}個のデータベース",

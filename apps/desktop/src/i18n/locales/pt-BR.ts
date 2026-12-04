@@ -2901,6 +2901,7 @@ export default withEnglishFallback({
     columnsAsXAxis: "Nomes das colunas no eixo X",
   },
   grid: {
+    savingBulkChanges: "Salvando {count} alterações",
     setTablePageSizeDefault: "Definir padrão para esta tabela",
     resetTablePageSizeDefault: "Usar padrão global",
     exportSelectedRowsScope: "Linhas selecionadas",
@@ -3540,6 +3541,7 @@ export default withEnglishFallback({
     layerPreviewSkipped: "{count} recurso(s) ignorado(s)",
     layerPreviewNoSupportedCrs: "Não foi possível visualizar: sistema ausente ou não suportado",
     layerPreviewNoGeometryData: "Não foi possível visualizar: não há dados geométricos válidos",
+    layerPreviewAttributeFilter: "Filtrar pelo valor do atributo",
     layerPreviewLabel: "Rótulo",
     layerPreviewExport: "Exportar imagem",
     layerPreviewMaximize: "Maximizar",
@@ -4554,8 +4556,8 @@ export default withEnglishFallback({
     x6aiSponsored: "cupom de 20%",
     x6aiDescription:
       'O x6.ai conecta Claude, GPT, Gemini, Grok e mais de 100 modelos populares, incluindo os principais modelos chineses, com uma única chave, com taxa de acerto de cache garantida de pelo menos 91%. O cliente baixa e entra com um clique, sem configuração; a assinatura começa em US$ 5/mês e aceita Alipay, Visa e Mastercard.\n🎁 Cadastre-se por este link e ganhe cupons de 20% e 10% de desconto. Envie "dbx" por mensagem privada ao atendimento para resgatar US$ 1.',
-    astraflowDescription: "O AstraFlow da UCloud oferece acesso a mais de 200 modelos populares de IA com uma única chave de API e é compatível com a API da OpenAI.\n🎁 ¥50 de crédito grátis, [resgate agora](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)!",
-    astraflowSponsored: "¥50 de crédito grátis",
+    astraflowDescription: "O AstraFlow da UCloud oferece acesso a mais de 200 modelos populares de IA com uma única chave de API e é compatível com a API da OpenAI.\n🎁 ¥25 de crédito grátis, [resgate agora](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)!",
+    astraflowSponsored: "¥25 de crédito grátis",
     packyapiSponsored: "$1 de crédito grátis",
     packyapiDescription:
       "⚡ O PackyCode é um relay de API estável para os principais modelos de IA: um endpoint, uma chave, failover automático e rotas rápidas dedicadas para Codex e Claude Code.\n🎁 Novos usuários recebem $1 de crédito grátis e desconto na primeira recarga; pague em RMB 1:1 sem taxas de câmbio, com descontos em grupo de até 80%.",
@@ -7904,6 +7906,9 @@ export default withEnglishFallback({
         latencystats: "Estatísticas de latência",
         cluster: "Cluster",
         keyspace: "Espaço de chaves",
+        throttling: "Limitação",
+        clusterInfo: "Informações do cluster",
+        scriptingEngines: "Mecanismos de scripting",
       },
     },
     field: "campo",
@@ -8287,6 +8292,7 @@ export default withEnglishFallback({
     preserveQuotedBracedParameters: "Preservar os placeholders de modelo em strings entre aspas simples",
   },
   transfer: {
+    preparingReview: "Preparando o plano de transferência",
     reviewBeforeStart: "Selecione Iniciar transferência para revisar o plano e confirmar antes de gravar dados.",
     log: {
       title: "Registro de execução",
@@ -10165,6 +10171,8 @@ export default withEnglishFallback({
     sidebarObjectInfoModeHidden: "Nenhuma",
     sidebarAllowHorizontalScroll: "Permitir rolagem horizontal da barra lateral",
     sidebarAllowHorizontalScrollDescription: "Mostrar nomes longos de tabelas, views e coleções por completo, permitindo a rolagem horizontal da barra lateral.",
+    sidebarShowGroupConnectionCounts: "Mostrar o número de conexões por grupo",
+    sidebarShowGroupConnectionCountsDescription: "Mostra quantas conexões cada grupo da barra lateral contém, incluindo subgrupos. A contagem segue o filtro ativo.",
     sidebarShowConnectionEndpoints: "Mostrar servidor e conta após o nome da conexão",
     sidebarShowConnectionEndpointsDescription: "Acrescenta servidor:porta{'@'}conta após cada nome de conexão na barra lateral para diferenciá-las.",
     sidebarHoverEnabled: "Expandir a barra lateral ao passar pela borda",
@@ -10530,7 +10538,7 @@ export default withEnglishFallback({
     redisScanPageSizeDescription: "Chaves solicitadas por página do Redis SCAN ao navegar pelas chaves.",
     redisScanPageSizeOption: "{count} chaves",
     redisValuePreviewLimit: "Limite de prévia de valores",
-    redisValuePreviewLimitDescription: "Tamanho máximo dos valores String e Bitmap carregados no editor. Padrão: 64 KiB; intervalo: 1–65536 KiB (64 MiB). Valores maiores podem ser baixados integralmente. A alteração atualiza os detalhes abertos sem edições não salvas.",
+    redisValuePreviewLimitDescription: "Tamanho máximo dos valores String e Bitmap carregados no editor. Padrão: 1 MiB; intervalo: 1–65536 KiB (64 MiB). Valores maiores podem ser baixados integralmente. A alteração atualiza os detalhes abertos sem edições não salvas.",
     redisDatabaseDisplayLimit: "Limite da lista de bancos de dados Redis",
     redisDatabaseDisplayLimitDescription: 'Somente conexões Redis: número máximo de bancos de dados exibidos de uma vez na barra lateral; o restante pode ser visto com "Carregar mais".',
     redisDatabaseDisplayLimitOption: "{count} bancos de dados",

@@ -2291,6 +2291,7 @@ export default withEnglishFallback({
     columnsAsXAxis: "Nazwy kolumn na osi X",
   },
   grid: {
+    savingBulkChanges: "Zapisywanie {count} zmian",
     rows: "Wiersze: {count}",
     totalRows: "Łącznie {count} wierszy",
     loadedRows: "Wczytano {count} wierszy",
@@ -2993,6 +2994,7 @@ export default withEnglishFallback({
     layerPreviewSkipped: "Pominięto elementy: {count}",
     layerPreviewNoSupportedCrs: "Nie można wyświetlić podglądu: brak układu współrzędnych lub jest nieobsługiwany",
     layerPreviewNoGeometryData: "Nie można wyświetlić podglądu: brak prawidłowych danych geometrycznych",
+    layerPreviewAttributeFilter: "Filtruj według wartości atrybutu",
     layerPreviewLabel: "Etykieta",
     layerPreviewExport: "Eksportuj obraz",
     layerPreviewMaximize: "Maksymalizuj",
@@ -3718,7 +3720,7 @@ export default withEnglishFallback({
     x6aiDescription:
       "x6.ai łączy Claude, GPT, Gemini, Grok i ponad 100 popularnych modeli, w tym wiodące modele chińskie, jednym kluczem, z gwarantowanym współczynnikiem trafień w pamięć podręczną na poziomie co najmniej 91%. Klient pobiera się i loguje jednym kliknięciem, bez konfiguracji; abonament od 5 USD miesięcznie, obsługa Alipay, Visa i Mastercard.\n🎁 Zarejestruj się przez ten link i odbierz kupony -20% oraz -10%. Napisz „dbx” prywatnie do obsługi klienta, aby odebrać 1 USD.",
     astraflowDescription: "AstraFlow firmy UCloud udostępnia ponad 200 popularnych modeli AI za pomocą jednego klucza API zgodnego z OpenAI API.",
-    astraflowSponsored: "¥50 bezpłatnych środków",
+    astraflowSponsored: "¥25 bezpłatnych środków",
     visitPartner: "Odwiedź stronę partnera",
     getApiKey: "Uzyskaj klucz API",
     defaultModel: "Model domyślny",
@@ -6865,6 +6867,9 @@ export default withEnglishFallback({
         latencystats: "Statystyki opóźnień",
         cluster: "Klaster",
         keyspace: "Przestrzeń kluczy",
+        throttling: "Ograniczanie",
+        clusterInfo: "Informacje o klastrze",
+        scriptingEngines: "Silniki skryptowe",
       },
     },
   },
@@ -7315,6 +7320,7 @@ export default withEnglishFallback({
     },
   },
   transfer: {
+    preparingReview: "Przygotowywanie planu transferu",
     log: {
       title: "Dziennik wykonywania",
       tableStarted: "Przesyłanie tabeli {table} ({index}/{total})",
@@ -9501,6 +9507,8 @@ export default withEnglishFallback({
     sidebarObjectInfoModeHidden: "Brak",
     sidebarAllowHorizontalScroll: "Zezwalaj na poziome przewijanie paska bocznego",
     sidebarAllowHorizontalScrollDescription: "Pokazuj długie nazwy tabel, widoków i kolekcji w całości, zezwalając na przewijanie w poziomie.",
+    sidebarShowGroupConnectionCounts: "Pokaż liczbę połączeń w grupach",
+    sidebarShowGroupConnectionCountsDescription: "Wyświetla liczbę połączeń w każdej grupie na pasku bocznym, łącznie z podgrupami. Liczba uwzględnia aktywny filtr.",
     sidebarShowConnectionEndpoints: "Pokazuj serwer i konto po nazwie połączenia",
     sidebarShowConnectionEndpointsDescription: "Dodaje „serwer:port{'@'}konto” po każdej nazwie połączenia na pasku bocznym, aby łatwo je odróżniać.",
     sidebarHoverEnabled: "Rozwijaj pasek boczny po najechaniu na krawędź",

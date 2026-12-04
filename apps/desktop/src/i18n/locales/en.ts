@@ -3191,6 +3191,7 @@ export default {
     columnsAsXAxis: "Column names on X axis",
   },
   grid: {
+    savingBulkChanges: "Saving {count} changes",
     setTablePageSizeDefault: "Set default for this table",
     resetTablePageSizeDefault: "Use global default",
     exportSelectedRowsScope: "Selected rows",
@@ -4049,6 +4050,7 @@ export default {
     layerPreviewSkipped: "Skipped {count} feature(s)",
     layerPreviewNoSupportedCrs: "Unable to preview: coordinate system missing or unsupported",
     layerPreviewNoGeometryData: "Unable to preview: no valid geometry data",
+    layerPreviewAttributeFilter: "Filter by attribute value",
     layerPreviewLabel: "Label",
     layerPreviewExport: "Export image",
     layerPreviewMaximize: "Maximize",
@@ -4843,8 +4845,8 @@ export default {
     x6aiSponsored: "20% off coupon",
     x6aiDescription:
       'x6.ai connects Claude, GPT, Gemini, Grok, and 100+ mainstream models with a single API key, with a guaranteed cache hit rate of at least 91%. The client downloads and signs in in one click with no setup; membership starts at $5/month and supports Alipay, Visa, and Mastercard.\n🎁 Register through this link to get 20%-off and 10%-off coupons. Message customer service "dbx" to claim $1.',
-    astraflowDescription: "AstraFlow by UCloud provides access to 200+ mainstream AI models with a single API key, compatible with the OpenAI API.\n🎁 ¥50 free credit — [claim it now](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)!",
-    astraflowSponsored: "¥50 free credit",
+    astraflowDescription: "AstraFlow by UCloud provides access to 200+ mainstream AI models with a single API key, compatible with the OpenAI API.\n🎁 ¥25 free credit — [claim it now](https://www.ucloud.cn/site/active/astraflow-credit?ytag=geo_waituo_dbx)!",
+    astraflowSponsored: "¥25 free credit",
     packyapiSponsored: "$1 free credit",
     packyapiDescription:
       "⚡ PackyCode is a stable API relay for mainstream AI models — one endpoint, one key, automatic failover, and dedicated high-speed routes for Codex and Claude Code.\n🎁 New users get $1 in free credits plus a first top-up discount; pay in RMB at 1:1 with no conversion markups, with group discounts up to 80% off.",
@@ -8779,6 +8781,9 @@ export default {
         latencystats: "Latency Stats",
         cluster: "Cluster",
         keyspace: "Keyspace",
+        throttling: "Throttling",
+        clusterInfo: "Cluster Info",
+        scriptingEngines: "Scripting Engines",
       },
     },
   },
@@ -9242,6 +9247,7 @@ export default {
     },
   },
   transfer: {
+    preparingReview: "Preparing transfer review",
     reviewBeforeStart: "Select Start Transfer to review the transfer plan and confirm before any data is written.",
     log: {
       title: "Execution log",
@@ -11243,6 +11249,8 @@ export default {
     sidebarObjectInfoModeHidden: "None",
     sidebarAllowHorizontalScroll: "Allow sidebar horizontal scroll",
     sidebarAllowHorizontalScrollDescription: "Show long table, view, and collection names in full by allowing horizontal sidebar scrolling.",
+    sidebarShowGroupConnectionCounts: "Show connection counts in sidebar groups",
+    sidebarShowGroupConnectionCountsDescription: "Show how many connections each group contains, including subgroups. Counts follow the active sidebar filter.",
     sidebarShowConnectionEndpoints: "Show server and account after connection names",
     sidebarShowConnectionEndpointsDescription: "Append server:port{'@'}account after each connection name in the sidebar to tell connections apart.",
     sidebarHoverEnabled: "Auto-expand sidebar on edge hover",
@@ -11682,7 +11690,7 @@ export default {
     redisScanPageSizeDescription: "Keys requested per Redis SCAN page when browsing keys.",
     redisScanPageSizeOption: "{count} keys",
     redisValuePreviewLimit: "Value preview limit",
-    redisValuePreviewLimitDescription: "Maximum String and Bitmap value size loaded in the editor. Default: 64 KiB; range: 1–65536 KiB (64 MiB). Larger values can be downloaded in full. Changing this refreshes open details without unsaved edits.",
+    redisValuePreviewLimitDescription: "Maximum String and Bitmap value size loaded in the editor. Default: 1 MiB; range: 1–65536 KiB (64 MiB). Larger values can be downloaded in full. Changing this refreshes open details without unsaved edits.",
     redisDatabaseDisplayLimit: "Redis database list limit",
     redisDatabaseDisplayLimitDescription: 'Redis connections only: maximum number of databases shown at once in the sidebar; the rest can be revealed with "Load more".',
     redisDatabaseDisplayLimitOption: "{count} databases",
