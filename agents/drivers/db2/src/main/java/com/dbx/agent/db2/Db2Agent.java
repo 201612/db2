@@ -3,6 +3,7 @@ package com.dbx.agent.db2;
 import com.dbx.agent.AbstractJdbcAgent;
 import com.dbx.agent.ColumnInfo;
 import com.dbx.agent.ConnectParams;
+import com.dbx.agent.ConstraintInfo;
 import com.dbx.agent.DatabaseInfo;
 import com.dbx.agent.ExecuteQueryOptions;
 import com.dbx.agent.ForeignKeyInfo;
@@ -27,8 +28,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -43,6 +46,55 @@ public final class Db2Agent extends AbstractJdbcAgent {
     private static final Set<String> CHARACTER_LENGTH_TYPES = Set.of("VARCHAR", "CHAR", "CLOB", "GRAPHIC", "VARGRAPHIC");
     private final Set<String> deferredQuerySessions = ConcurrentHashMap.newKeySet();
     private final Set<String> deferredTableReadSessions = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Driver profile that selects the z/OS catalog surface explicitly. The
+     * connection form writes this value, so a z/OS connection never depends on
+     * the catalog probe and a LUW connection never runs the z/OS branches.
+     */
+    private static final String ZOS_DRIVER_PROFILE = "db2-zos";
+    /** SYSIBM.SYSTABLES.TYPE values DBX surfaces on z/OS; G is a global temp table. */
+    private static final String ZOS_TABLE_TYPES = "'T','V','A','M','X','G'";
+    /**
+     * SYSIBM.SYSINDEXES.UNIQUERULE values that make an index unique, verified
+     * against a live z/OS catalog: P (unique, no nullable key), U (unique),
+     * C (unique constraint), X (XML column index). D/N/G are not unique.
+     * Note that P does not imply a primary key; use SYSTABCONST for that.
+     */
+    private static final Set<String> ZOS_UNIQUE_INDEX_RULES = Set.of("P", "U", "C", "X");
+
+    /** Set once per connection; every z/OS metadata query branches on it. */
+    private volatile boolean zosCatalog;
+
+    @Override
+    protected void afterConnect(ConnectParams params, java.sql.Connection connection) throws Exception {
+        super.afterConnect(params, connection);
+        zosCatalog = isZosDriverProfile(params.getDriver_profile()) || detectZosCatalog(connection);
+    }
+
+    private static boolean isZosDriverProfile(String driverProfile) {
+        return driverProfile != null && ZOS_DRIVER_PROFILE.equalsIgnoreCase(driverProfile.trim());
+    }
+
+    /**
+     * z/OS has no SYSCAT views at all, while LUW exposes SYSIBM.SYSSCHEMATA as a
+     * compatibility view. That asymmetry is the cheapest discriminator that does
+     * not require extra privileges.
+     */
+    private static boolean detectZosCatalog(java.sql.Connection connection) {
+        try (java.sql.Statement stmt = connection.createStatement()) {
+            stmt.executeQuery("SELECT 1 FROM SYSIBM.SYSSCHEMATA FETCH FIRST 1 ROWS ONLY").close();
+            return false;
+        } catch (SQLException notLuw) {
+            // Fall through: confirm the z/OS base table is reachable before trusting it.
+        }
+        try (java.sql.Statement stmt = connection.createStatement()) {
+            stmt.executeQuery("SELECT NAME FROM SYSIBM.SYSTABLES FETCH FIRST 1 ROWS ONLY").close();
+            return true;
+        } catch (SQLException notZos) {
+            return false;
+        }
+    }
 
     @Override
     protected String driverClass() {
@@ -93,7 +145,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<String> listSchemas() {
         return unchecked(() -> {
             List<String> result = new ArrayList<>();
-            String sql = "SELECT SCHEMANAME FROM SYSCAT.SCHEMATA ORDER BY SCHEMANAME";
+            // SYSCAT does not exist on z/OS (SQLCODE -204); schemas live in
+            // SYSIBM.SYSSCHEMATA with a NAME column instead of SCHEMANAME.
+            String sql = zosCatalog
+                ? "SELECT NAME FROM SYSIBM.SYSSCHEMATA ORDER BY NAME"
+                : "SELECT SCHEMANAME FROM SYSCAT.SCHEMATA ORDER BY SCHEMANAME";
             try (java.sql.Statement stmt = requireConnected().createStatement();
                  ResultSet rs = stmt.executeQuery(sql)) {
                 while (rs.next()) {
@@ -108,7 +164,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<TableInfo> listTables(String schema) {
         return unchecked(() -> {
             List<TableInfo> result = new ArrayList<>();
-            String sql = "SELECT TABNAME, TYPE, REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TYPE IN ('T','V') ORDER BY TABNAME";
+            // z/OS keeps the object type in SYSIBM.SYSTABLES.TYPE and the comment
+            // in REMARKS of the same row, so one query still serves both.
+            String sql = zosCatalog
+                ? "SELECT NAME, TYPE, REMARKS FROM SYSIBM.SYSTABLES WHERE CREATOR = ? AND TYPE IN ("
+                    + ZOS_TABLE_TYPES + ") ORDER BY NAME"
+                : "SELECT TABNAME, TYPE, REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TYPE IN ('T','V') ORDER BY TABNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
                 try (ResultSet rs = stmt.executeQuery()) {
@@ -322,6 +383,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
     @Override
     public List<IndexInfo> listIndexes(String schema, String table) {
         return unchecked(() -> {
+            if (zosCatalog) {
+                return zosIndexes(schema, table);
+            }
             List<IndexInfo> result = new ArrayList<>();
             String sql = "SELECT INDNAME, COLNAMES, UNIQUERULE FROM SYSCAT.INDEXES WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY INDNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
@@ -350,9 +414,239 @@ public final class Db2Agent extends AbstractJdbcAgent {
     }
 
     @Override
+    public String getTableComment(String schema, String table) {
+        return unchecked(() -> {
+            // z/OS keeps the comment in SYSIBM.SYSTABLES.REMARKS; SYSCAT.TABLES is
+            // absent there (-204), which made this optional lookup surface as HTTP
+            // 500 after every query.
+            String sql = zosCatalog
+                ? "SELECT REMARKS FROM SYSIBM.SYSTABLES WHERE CREATOR = ? AND NAME = ? AND TYPE IN ("
+                    + ZOS_TABLE_TYPES + ")"
+                : "SELECT REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = ? AND TABNAME = ?";
+            try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+                // Both catalogs compare these columns case-sensitively: a lowercase
+                // predicate matches 0 rows on z/OS even though the uppercase object
+                // exists, and callers do pass lowercase names. Retry with upper case
+                // before reporting "no comment", mirroring db2_table_comment.
+                for (Object[] names : new Object[][] {
+                    {schema, table},
+                    {schema == null ? null : schema.trim().toUpperCase(Locale.ROOT),
+                     table == null ? null : table.trim().toUpperCase(Locale.ROOT)}
+                }) {
+                    stmt.setString(1, (String) names[0]);
+                    stmt.setString(2, (String) names[1]);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        if (!rs.next()) {
+                            continue;
+                        }
+                        String comment = metadataString(rs, 1);
+                        if (comment != null && !comment.trim().isEmpty()) {
+                            return comment;
+                        }
+                    }
+                }
+                return null;
+            }
+        });
+    }
+
+    @Override
+    public List<ConstraintInfo> listConstraints(String schema, String table) {
+        return unchecked(() -> {
+            if (!zosCatalog) {
+                throw new UnsupportedOperationException("Constraint metadata is not supported by this driver");
+            }
+            List<ConstraintInfo> result = new ArrayList<>();
+            // z/OS has no SYSCAT.TABCONST/KEYCOLUSE. Primary and unique constraints
+            // come from SYSIBM.SYSTABCONST, whose key columns are only reachable
+            // through the backing index in SYSIBM.SYSKEYS.
+            String tableConstraintSql = "SELECT C.CONSTNAME, C.TYPE, K.COLNAME, K.COLSEQ "
+                + "FROM SYSIBM.SYSTABCONST C "
+                + "LEFT JOIN SYSIBM.SYSKEYS K ON K.IXNAME = C.IXNAME AND K.IXCREATOR = C.IXOWNER "
+                + "WHERE C.TBCREATOR = ? AND C.TBNAME = ? AND C.TYPE IN ('P','U') "
+                + "ORDER BY C.CONSTNAME, K.COLSEQ";
+            Map<String, String> typeByName = new LinkedHashMap<>();
+            Map<String, List<String>> columnsByName = new LinkedHashMap<>();
+            try (PreparedStatement stmt = requireConnected().prepareStatement(tableConstraintSql)) {
+                stmt.setString(1, schema);
+                stmt.setString(2, table);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        String name = trimToEmpty(rs.getString(1)).trim();
+                        if (name.isEmpty()) {
+                            continue;
+                        }
+                        typeByName.putIfAbsent(name, trimToEmpty(rs.getString(2)).trim());
+                        columnsByName.computeIfAbsent(name, key -> new ArrayList<>());
+                        String column = trimToEmpty(rs.getString(3)).trim();
+                        if (!column.isEmpty()) {
+                            columnsByName.get(name).add(column);
+                        }
+                    }
+                }
+            }
+            for (Map.Entry<String, String> entry : typeByName.entrySet()) {
+                String type = "P".equals(entry.getValue()) ? "PRIMARY KEY" : "UNIQUE";
+                result.add(new ConstraintInfo(
+                    entry.getKey(),
+                    type,
+                    "",
+                    columnsByName.getOrDefault(entry.getKey(), List.of()),
+                    null,
+                    null,
+                    null,
+                    null
+                ));
+            }
+            // CHECK constraints only live in SYSIBM.SYSCHECKS on z/OS; they have no
+            // SYSTABCONST row. TBOWNER is the z/OS spelling of the table schema.
+            String checkSql = "SELECT CHECKNAME, CHECKCONDITION FROM SYSIBM.SYSCHECKS "
+                + "WHERE TBOWNER = ? AND TBNAME = ? ORDER BY CHECKNAME";
+            try (PreparedStatement stmt = requireConnected().prepareStatement(checkSql)) {
+                stmt.setString(1, schema);
+                stmt.setString(2, table);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        result.add(new ConstraintInfo(
+                            trimToEmpty(rs.getString(1)).trim(),
+                            "CHECK",
+                            trimToEmpty(rs.getString(2)).trim(),
+                            List.of(),
+                            null,
+                            null,
+                            null,
+                            null
+                        ));
+                    }
+                }
+            }
+            // Referential constraints are reported by listForeignKeys, which owns the
+            // SYSRELS/SYSFOREIGNKEYS lookup; they are not duplicated here.
+            return result;
+        });
+    }
+
+    /**
+     * z/OS splits index metadata across two catalogs: SYSIBM.SYSINDEXES holds the
+     * header (NAME, UNIQUERULE) and SYSIBM.SYSKEYS has one row per key column.
+     * There is no COLNAMES column, and SYSCAT.INDEXES does not exist (-204).
+     *
+     * <p>UNIQUERULE alone is not enough: a UNIQUE or PRIMARY KEY constraint is
+     * backed by an index whose rule is C or R, not U. The constraint catalog is
+     * authoritative for is_primary, and the rule whitelist covers the rest.
+     */
+    private List<IndexInfo> zosIndexes(String schema, String table) throws SQLException {
+        // The constraint type comes from a correlated scalar subquery rather than a
+        // second LEFT JOIN: joining both SYSKEYS and SYSTABCONST multiplies the rows
+        // by the number of constraints on the index, duplicating key columns.
+        // FETCH FIRST keeps it to one row and the ORDER BY lets PRIMARY KEY win.
+        String sql = "SELECT I.NAME, I.UNIQUERULE, K.COLNAME, K.COLSEQ, K.ORDERING, "
+            + "(SELECT C.TYPE FROM SYSIBM.SYSTABCONST C "
+            + "  WHERE C.IXNAME = I.NAME AND C.IXOWNER = I.CREATOR "
+            + "    AND C.TBCREATOR = I.TBCREATOR AND C.TBNAME = I.TBNAME "
+            + "  ORDER BY CASE WHEN C.TYPE = 'P' THEN 0 ELSE 1 END "
+            + "  FETCH FIRST 1 ROW ONLY) "
+            + "FROM SYSIBM.SYSINDEXES I "
+            + "LEFT JOIN SYSIBM.SYSKEYS K ON K.IXNAME = I.NAME AND K.IXCREATOR = I.CREATOR "
+            + "WHERE I.TBCREATOR = ? AND I.TBNAME = ? ORDER BY I.NAME, K.COLSEQ";
+        Map<String, String> ruleByName = new LinkedHashMap<>();
+        Map<String, String> constraintTypeByName = new LinkedHashMap<>();
+        Map<String, List<String>> columnsByName = new LinkedHashMap<>();
+        Map<String, List<String>> directionsByName = new LinkedHashMap<>();
+        try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+            stmt.setString(1, schema);
+            stmt.setString(2, table);
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    String name = trimToEmpty(rs.getString(1)).trim();
+                    if (name.isEmpty()) {
+                        continue;
+                    }
+                    ruleByName.putIfAbsent(name, trimToEmpty(rs.getString(2)).trim());
+                    String constraintType = trimToEmpty(rs.getString(6)).trim();
+                    if (!constraintType.isEmpty()) {
+                        constraintTypeByName.putIfAbsent(name, constraintType);
+                    }
+                    columnsByName.computeIfAbsent(name, key -> new ArrayList<>());
+                    directionsByName.computeIfAbsent(name, key -> new ArrayList<>());
+                    String column = trimToEmpty(rs.getString(3)).trim();
+                    // A LEFT JOIN row without a SYSKEYS match still describes an
+                    // index, just without key columns; skip only the column part.
+                    if (column.isEmpty()) {
+                        continue;
+                    }
+                    columnsByName.get(name).add(column);
+                    // ORDERING is 'A', 'D', or blank when no direction is recorded;
+                    // blank means the default ascending.
+                    directionsByName.get(name).add("D".equals(trimToEmpty(rs.getString(5)).trim()) ? "DESC" : "ASC");
+                }
+            }
+        }
+        List<IndexInfo> result = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : columnsByName.entrySet()) {
+            String name = entry.getKey();
+            String rule = ruleByName.getOrDefault(name, "");
+            String constraintType = constraintTypeByName.get(name);
+            // is_primary must come from the constraint catalog, not UNIQUERULE: on
+            // z/OS 'P' means "unique with no nullable key columns", which a plain
+            // CREATE UNIQUE INDEX also produces. Reporting those as primary keys
+            // made the index page disagree with the empty constraint list.
+            boolean primary = "P".equals(constraintType);
+            boolean unique = ZOS_UNIQUE_INDEX_RULES.contains(rule);
+            IndexInfo index = new IndexInfo(name, entry.getValue(), unique, primary, null, null, null, null);
+            index.setConstraint_backed(constraintType != null);
+            List<String> directions = directionsByName.get(name);
+            index.setKey_directions(directions == null ? null : directions);
+            result.add(index);
+        }
+        return result;
+    }
+
+    @Override
     public List<ForeignKeyInfo> listForeignKeys(String schema, String table) {
         return unchecked(() -> {
             List<ForeignKeyInfo> result = new ArrayList<>();
+            if (zosCatalog) {
+                // z/OS describes relationships in SYSIBM.SYSRELS / SYSIBM.SYSFOREIGNKEYS.
+                // SYSFOREIGNKEYS only stores the referencing side, so ref_column stays
+                // empty; resolving it would need the referenced table's primary index.
+                String relSql = "SELECT RELNAME, REFTBNAME FROM SYSIBM.SYSRELS "
+                    + "WHERE CREATOR = ? AND TBNAME = ? ORDER BY RELNAME";
+                String fkSql = "SELECT COLNAME FROM SYSIBM.SYSFOREIGNKEYS "
+                    + "WHERE RELNAME = ? AND CREATOR = ? AND TBNAME = ? ORDER BY COLSEQ";
+                try (PreparedStatement relStmt = requireConnected().prepareStatement(relSql)) {
+                    relStmt.setString(1, schema);
+                    relStmt.setString(2, table);
+                    List<Object[]> relationships = new ArrayList<>();
+                    try (ResultSet rs = relStmt.executeQuery()) {
+                        while (rs.next()) {
+                            relationships.add(new Object[] {rs.getString(1).trim(), rs.getString(2).trim()});
+                        }
+                    }
+                    try (PreparedStatement fkStmt = requireConnected().prepareStatement(fkSql)) {
+                        for (Object[] rel : relationships) {
+                            String relName = (String) rel[0];
+                            fkStmt.setString(1, relName);
+                            fkStmt.setString(2, schema);
+                            // RELNAME is only unique per table on z/OS: generated names
+                            // such as IDENT repeat across tables in one schema, so
+                            // TBNAME is required or columns leak between tables.
+                            fkStmt.setString(3, table);
+                            try (ResultSet rs = fkStmt.executeQuery()) {
+                                while (rs.next()) {
+                                    result.add(new ForeignKeyInfo(
+                                        relName,
+                                        trimToEmpty(rs.getString(1)).trim(),
+                                        (String) rel[1],
+                                        ""
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                return result;
+            }
             String sql = "SELECT CONSTNAME, FK_COLNAMES, REFTABNAME, PK_COLNAMES FROM SYSCAT.REFERENCES WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY CONSTNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
@@ -382,7 +676,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<TriggerInfo> listTriggers(String schema, String table) {
         return unchecked(() -> {
             List<TriggerInfo> result = new ArrayList<>();
-            String sql = "SELECT TRIGNAME, TRIGEVENT, TRIGTIME FROM SYSCAT.TRIGGERS WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY TRIGNAME";
+            // z/OS keeps triggers in SYSIBM.SYSTRIGGERS; TBOWNER is the schema
+            // column there and TBCREATOR raises SQLCODE -206.
+            String sql = zosCatalog
+                ? "SELECT NAME, TRIGEVENT, TRIGTIME FROM SYSIBM.SYSTRIGGERS WHERE TBOWNER = ? AND TBNAME = ? ORDER BY NAME"
+                : "SELECT TRIGNAME, TRIGEVENT, TRIGTIME FROM SYSCAT.TRIGGERS WHERE TABSCHEMA = ? AND TABNAME = ? ORDER BY TRIGNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
                 stmt.setString(2, table);

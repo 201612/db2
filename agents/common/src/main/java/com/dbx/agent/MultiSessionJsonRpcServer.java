@@ -1,7 +1,9 @@
 package com.dbx.agent;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -40,6 +42,8 @@ public final class MultiSessionJsonRpcServer implements AutoCloseable {
     private final ExecutorService cleanup;
     private final JdbcConnectionPoolRegistry poolRegistry;
     private final Gson gson = new Gson();
+    /** Keeps explicit JSON nulls, which plain Gson drops from a JsonObject. */
+    private final Gson nullResultGson = new GsonBuilder().serializeNulls().create();
     private final PrintStream protocolOutput = new PrintStream(System.out, true, StandardCharsets.UTF_8);
     private final Object outputLock = new Object();
     private final Object maintenanceLock = new Object();
@@ -236,7 +240,15 @@ public final class MultiSessionJsonRpcServer implements AutoCloseable {
                 String sessionId = params.has("agentSessionId") ? params.get("agentSessionId").getAsString() : LEGACY_SESSION_ID;
                 result = session(sessionId).handle(method, params);
             }
-            response.add("result", gson.toJsonTree(result));
+            // Gson drops a null member from a JsonObject unless serializeNulls is
+            // on, so a legitimate null result (e.g. a table with no comment) turned
+            // into a response carrying neither 'result' nor 'error'.
+            JsonElement resultElement = gson.toJsonTree(result);
+            if (resultElement == null || resultElement.isJsonNull()) {
+                response.add("result", JsonNull.INSTANCE);
+            } else {
+                response.add("result", resultElement);
+            }
         } catch (Throwable error) {
             response.add("error", AgentRpcError.toJson(error, method, stringOrNull(params, "agentSessionId")));
         }
@@ -448,7 +460,7 @@ public final class MultiSessionJsonRpcServer implements AutoCloseable {
 
     private void writeResponse(JsonObject response) {
         synchronized (outputLock) {
-            protocolOutput.println(gson.toJson(response));
+            protocolOutput.println(nullResultGson.toJson(response));
             protocolOutput.flush();
         }
     }
