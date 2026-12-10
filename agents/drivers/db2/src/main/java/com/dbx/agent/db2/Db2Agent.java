@@ -20,7 +20,22 @@ import com.dbx.agent.QueryPageResult;
 import com.dbx.agent.QueryResult;
 import com.dbx.agent.TableInfo;
 import com.dbx.agent.TriggerInfo;
+import java.io.ByteArrayInputStream;
+import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.PreparedStatement;
@@ -28,10 +43,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -114,6 +132,22 @@ public final class Db2Agent extends AbstractJdbcAgent {
     @Override
     protected String buildJdbcUrl(ConnectParams params) {
         return buildUrl(params);
+    }
+
+    @Override
+    protected Properties buildConnectionProperties(ConnectParams params) {
+        Properties properties = super.buildConnectionProperties(params);
+        // JCC -4461 (SQLSTATE=42815): a property may not be supplied twice, once in
+        // the JDBC URL and once in the Properties object. url_params and
+        // connection_string both end up inside the URL, so any key they declare
+        // must be dropped here.
+        for (String key : properties.stringPropertyNames().toArray(new String[0])) {
+            if (urlDeclaresParam(params, key)) {
+                properties.remove(key);
+            }
+        }
+        applySslProperties(params, properties);
+        return properties;
     }
 
     @Override
@@ -328,7 +362,13 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<ColumnInfo> getColumns(String schema, String table) {
         return unchecked(() -> {
             Set<String> pkColumns = new java.util.HashSet<>();
-            String pkSql = """
+            // z/OS has no SYSCAT.KEYCOLUSE/TABCONST (-204). Primary key columns are
+            // reachable through the constraint's backing index in SYSIBM.SYSKEYS.
+            String pkSql = zosCatalog
+                ? "SELECT K.COLNAME FROM SYSIBM.SYSTABCONST C "
+                    + "JOIN SYSIBM.SYSKEYS K ON K.IXNAME = C.IXNAME AND K.IXCREATOR = C.IXOWNER "
+                    + "WHERE C.TYPE = 'P' AND C.TBCREATOR = ? AND C.TBNAME = ? ORDER BY K.COLSEQ"
+                : """
                 SELECT kc.COLNAME FROM SYSCAT.KEYCOLUSE kc
                 JOIN SYSCAT.TABCONST tc ON kc.CONSTNAME = tc.CONSTNAME AND kc.TABSCHEMA = tc.TABSCHEMA AND kc.TABNAME = tc.TABNAME
                 WHERE tc.TYPE = 'P' AND tc.TABSCHEMA = ? AND tc.TABNAME = ?
@@ -344,7 +384,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
             }
 
             List<ColumnInfo> result = new ArrayList<>();
-            String colSql = """
+            // z/OS spells the table schema TBCREATOR and keeps the ordinal in COLNO,
+            // the same column names as LUW but under SYSIBM instead of SYSCAT.
+            String colSql = zosCatalog
+                ? "SELECT NAME, TYPENAME, NULLS, DEFAULT, LENGTH, SCALE, REMARKS "
+                    + "FROM SYSIBM.SYSCOLUMNS WHERE TBCREATOR = ? AND TBNAME = ? ORDER BY COLNO"
+                : """
                 SELECT COLNAME, TYPENAME, NULLS, DEFAULT, LENGTH, SCALE, REMARKS
                 FROM SYSCAT.COLUMNS
                 WHERE TABSCHEMA = ? AND TABNAME = ?
@@ -355,8 +400,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 stmt.setString(2, table);
                 try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
-                        String name = rs.getString("COLNAME").trim();
-                        String typeName = rs.getString("TYPENAME").trim();
+                        // z/OS calls the column NAME; LUW calls it COLNAME.
+                        String name = (zosCatalog ? rs.getString(1) : rs.getString("COLNAME")).trim();
+                        String typeName = rs.getString(2).trim();
                         Integer length = intObject(rs, "LENGTH");
                         Integer scale = intObject(rs, "SCALE");
                         String dataType = formatDataType(typeName, length, scale);
@@ -1048,6 +1094,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
         return value == null ? null : value.trim();
     }
 
+    private static String trimToNull(String value) {
+        String trimmed = value == null ? null : value.trim();
+        return trimmed == null || trimmed.isEmpty() ? null : trimmed;
+    }
+
     private static String trimToEmpty(String value) {
         return value == null ? "" : value.trim();
     }
@@ -1055,6 +1106,300 @@ public final class Db2Agent extends AbstractJdbcAgent {
     private static String coalesce(String value) {
         return value == null ? "" : value;
     }
+
+    // ==================== SSL ====================
+
+    private static final String SSL_STORE_DIR = "dbx-db2-ssl";
+
+    /**
+     * JCC 11.5 only accepts JKS or PKCS12 stores and cannot read PEM directly.
+     * The PEM certificate and key from the form are written to a temporary
+     * PKCS12 store and its path is passed as a connection property. Properties
+     * the user already declared in the extra URL parameters always win.
+     */
+    private static void applySslProperties(ConnectParams params, Properties properties) {
+        if (!params.isSsl()) {
+            return;
+        }
+        if (!urlDeclaresParam(params, "sslConnection")) {
+            properties.setProperty("sslConnection", "true");
+        }
+
+        String caPath = trimToNull(params.getCa_cert_path());
+        if (caPath != null && !urlDeclaresParam(params, "sslTrustStoreLocation")) {
+            StoreFile trust = materializeStore(caPath, null, "trust");
+            properties.setProperty("sslTrustStoreLocation", trust.location());
+            properties.setProperty("sslTrustStorePassword", trust.password());
+            properties.setProperty("sslTrustStoreType", trust.type());
+        }
+
+        String certPath = trimToNull(params.getClient_cert_path());
+        String keyPath = trimToNull(params.getClient_key_path());
+        if ((certPath == null) != (keyPath == null)) {
+            throw new IllegalArgumentException("Client certificate and key must be provided together");
+        }
+        if (certPath != null && !urlDeclaresParam(params, "sslKeyStoreLocation")) {
+            StoreFile key = materializeStore(certPath, keyPath, "key");
+            properties.setProperty("sslKeyStoreLocation", key.location());
+            properties.setProperty("sslKeyStorePassword", key.password());
+            properties.setProperty("sslKeyStoreType", key.type());
+        }
+    }
+
+    /**
+     * Whether the URL already declares a connection property. url_params is
+     * appended by {@link #buildUrl}, and connection_string is a complete URL,
+     * so both must be checked. Otherwise the same property appears in the URL
+     * and in the Properties object, which JCC rejects with -4461 / SQLSTATE=42815.
+     */
+    private static boolean urlDeclaresParam(ConnectParams params, String key) {
+        return declaresInParams(params.getUrl_params(), key)
+            || declaresInParams(params.getConnection_string(), key);
+    }
+
+    private static boolean declaresInParams(String raw, String key) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        for (String part : raw.split("[;&?]")) {
+            int equals = part.indexOf('=');
+            String name = (equals < 0 ? part : part.substring(0, equals)).trim();
+            // connection_string looks like jdbc:db2://host:50001/SAMPLE:user=xxx,
+            // so the key still carries the URL prefix. Only the part after the
+            // last ':' is the real property name.
+            int colon = name.lastIndexOf(':');
+            if (colon >= 0) {
+                name = name.substring(colon + 1).trim();
+            }
+            if (name.equalsIgnoreCase(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static StoreFile materializeStore(String primaryPath, String keyPath, String role) {
+        Path primary = Paths.get(primaryPath);
+        byte[] primaryBytes = readBytes(primary, role);
+
+        if (keyPath == null && !looksLikePem(primaryBytes)) {
+            throw new IllegalArgumentException(
+                role + " store " + primaryPath + " is not PEM; put sslTrustStoreLocation / "
+                    + "sslTrustStorePassword / sslTrustStoreType into the extra URL parameters "
+                    + "to use a JKS or PKCS12 file directly");
+        }
+
+        try {
+            byte[] keyBytes = keyPath == null ? null : readBytes(Paths.get(keyPath), role);
+            KeyStore store = KeyStore.getInstance("PKCS12");
+            store.load(null, null);
+
+            // The password must be a pure function of the store contents.
+            // An earlier version used a fresh UUID per call while the .p12 was
+            // cached by content hash, so a cache hit returned the *new* password
+            // for a file encrypted with the *old* one. JCC then failed with
+            // -4461 on every second connection or reconnect with the same PEM.
+            String digest = sha256(primaryBytes) + (keyBytes == null ? "" : "-" + sha256(keyBytes));
+            String password = derivedStorePassword(digest);
+            char[] secret = password.toCharArray();
+
+            if (keyBytes == null) {
+                List<Certificate> trustChain = readCertificates(primaryBytes);
+                if (trustChain.isEmpty()) {
+                    // An empty trust store would still be written and handed to
+                    // JCC, and the handshake would then fail with an unrelated
+                    // "certificate not trusted" error instead of pointing at the
+                    // file the user actually picked.
+                    throw new IllegalArgumentException(role + " file " + primaryPath + " contains no certificate");
+                }
+                int index = 0;
+                for (Certificate cert : trustChain) {
+                    store.setCertificateEntry("ca-" + index++, cert);
+                }
+            } else {
+                // A client certificate PEM usually carries the leaf plus the
+                // issuing chain. generateCertificate() would silently drop
+                // everything after the first block and the handshake then fails
+                // on servers that do not have the intermediate installed.
+                List<Certificate> chain = readCertificates(primaryBytes);
+                if (chain.isEmpty()) {
+                    throw new IllegalArgumentException(role + " file " + primaryPath + " contains no certificate");
+                }
+                store.setKeyEntry("client", readPrivateKey(keyBytes), secret, chain.toArray(new Certificate[0]));
+            }
+
+            Path target = storeDirectory().resolve(role + "-" + digest + ".p12");
+            Path tmp = Files.createTempFile(storeDirectory(), role + "-", ".tmp");
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                store.store(out, secret);
+            }
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            return new StoreFile(target.toAbsolutePath().toString(), password, "PKCS12");
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException(
+                "Failed to build " + role + " store from " + primaryPath + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Passphrase for the generated PKCS12 store, derived from the store's own
+     * content hash. Same inputs always produce the same password, which is what
+     * makes the on-disk cache safe to reuse.
+     *
+     * <p>This is not a secret: the .p12 lives in a private temp directory and
+     * anyone who can read it can read the source PEM too. Its only job is to
+     * satisfy JCC's integrity check without ever drifting out of sync with the
+     * cached file.
+     */
+    private static String derivedStorePassword(String digest) throws Exception {
+        byte[] seed = MessageDigest.getInstance("SHA-256")
+            .digest(("dbx-db2-ssl-store:" + digest).getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(seed).substring(0, 32);
+    }
+
+    /**
+     * Parse every {@code -----BEGIN CERTIFICATE-----} block in a PEM.
+     *
+     * <p>Deliberately does not use {@code generateCertificates()} on the whole
+     * byte array: when the same file also holds a private key block, that call
+     * reports the key block as a parse error on some JDKs, and it gives no
+     * ordering guarantee for chain assembly. Splitting on the armour first keeps
+     * one bad block from discarding the rest of the chain.
+     */
+    private static List<Certificate> readCertificates(byte[] pem) throws Exception {
+        CertificateFactory factory = CertificateFactory.getInstance("X.509");
+        String text = new String(pem, StandardCharsets.ISO_8859_1);
+        List<Certificate> certificates = new ArrayList<>();
+        int cursor = 0;
+        while (true) {
+            int begin = text.indexOf("-----BEGIN CERTIFICATE-----", cursor);
+            if (begin < 0) {
+                break;
+            }
+            int end = text.indexOf("-----END CERTIFICATE-----", begin);
+            if (end < 0) {
+                throw new IllegalArgumentException("Unterminated PEM certificate block");
+            }
+            end += "-----END CERTIFICATE-----".length();
+            String block = text.substring(begin, end);
+            certificates.add(factory.generateCertificate(new ByteArrayInputStream(block.getBytes(StandardCharsets.ISO_8859_1))));
+            cursor = end;
+        }
+        return certificates;
+    }
+
+    private static Path storeDirectory() throws Exception {
+        Path dir = Paths.get(System.getProperty("java.io.tmpdir"), SSL_STORE_DIR);
+        Files.createDirectories(dir);
+        // The store holds a private key when a client key is supplied, so keep
+        // it owner-only. On Windows this throws UnsupportedOperationException;
+        // the temp dir there is already per-user and ACL-protected.
+        try {
+            Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows / non-POSIX filesystem.
+        }
+        return dir;
+    }
+
+    private static byte[] readBytes(Path path, String role) {
+        try {
+            return Files.readAllBytes(path);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Cannot read " + role + " file " + path + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static boolean looksLikePem(byte[] bytes) {
+        return new String(bytes, StandardCharsets.ISO_8859_1).contains("-----BEGIN");
+    }
+
+    private static PrivateKey readPrivateKey(byte[] bytes) throws Exception {
+        String pem = new String(bytes, StandardCharsets.ISO_8859_1);
+        if (pem.contains("BEGIN RSA PRIVATE KEY")) {
+            return KeyFactory.getInstance("RSA")
+                .generatePrivate(new PKCS8EncodedKeySpec(wrapPkcs1Rsa(pemBody(pem, "RSA PRIVATE KEY"))));
+        }
+        if (pem.contains("BEGIN PRIVATE KEY")) {
+            PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(pemBody(pem, "PRIVATE KEY"));
+            try {
+                return KeyFactory.getInstance("RSA").generatePrivate(spec);
+            } catch (Exception rsaFailure) {
+                return KeyFactory.getInstance("EC").generatePrivate(spec);
+            }
+        }
+        if (pem.contains("BEGIN EC PRIVATE KEY")) {
+            throw new IllegalArgumentException(
+                "EC PRIVATE KEY (SEC1) is not supported; convert it first: "
+                    + "openssl pkcs8 -topk8 -nocrypt -in key.pem -out key-pkcs8.pem");
+        }
+        throw new IllegalArgumentException("Unsupported private key format; expected PEM PKCS#8 or PKCS#1");
+    }
+
+    private static byte[] pemBody(String pem, String label) {
+        String begin = "-----BEGIN " + label + "-----";
+        String end = "-----END " + label + "-----";
+        int from = pem.indexOf(begin);
+        if (from < 0) {
+            throw new IllegalArgumentException("Malformed PEM block: " + label);
+        }
+        int to = pem.indexOf(end, from + begin.length());
+        if (to < 0) {
+            throw new IllegalArgumentException("Malformed PEM block: " + label);
+        }
+        String base64 = pem.substring(from + begin.length(), to).replaceAll("\\s", "");
+        return Base64.getDecoder().decode(base64);
+    }
+
+    /** PKCS#1 -> PKCS#8: SEQUENCE { INTEGER 0, SEQUENCE { OID rsaEncryption, NULL }, OCTET STRING } */
+    private static byte[] wrapPkcs1Rsa(byte[] pkcs1) {
+        byte[] version = {(byte) 0x02, (byte) 0x01, (byte) 0x00};
+        byte[] algorithm = {(byte) 0x30, (byte) 0x0d,
+            (byte) 0x06, (byte) 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86,
+            (byte) 0xf7, 0x0d, 0x01, 0x01, 0x01, (byte) 0x05, (byte) 0x00};
+        return derTag((byte) 0x30, concat(version, algorithm, derTag((byte) 0x04, pkcs1)));
+    }
+
+    private static byte[] derTag(byte tag, byte[] content) {
+        int length = content.length;
+        byte[] header;
+        if (length < 0x80) {
+            header = new byte[] {tag, (byte) length};
+        } else if (length <= 0xFF) {
+            header = new byte[] {tag, (byte) 0x81, (byte) length};
+        } else if (length <= 0xFFFF) {
+            header = new byte[] {tag, (byte) 0x82, (byte) (length >> 8), (byte) length};
+        } else {
+            header = new byte[] {tag, (byte) 0x83, (byte) (length >> 16), (byte) (length >> 8), (byte) length};
+        }
+        return concat(header, content);
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int total = 0;
+        for (byte[] part : parts) {
+            total += part.length;
+        }
+        byte[] result = new byte[total];
+        int offset = 0;
+        for (byte[] part : parts) {
+            System.arraycopy(part, 0, result, offset, part.length);
+            offset += part.length;
+        }
+        return result;
+    }
+
+    private static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private record StoreFile(String location, String password, String type) {}
 
     public static void main(String[] args) {
         new MultiSessionJsonRpcServer(Db2Agent::new).run();
