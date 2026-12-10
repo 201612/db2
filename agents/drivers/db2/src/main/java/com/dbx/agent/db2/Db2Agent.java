@@ -154,6 +154,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
     protected void afterDisconnect() {
         deferredQuerySessions.clear();
         deferredTableReadSessions.clear();
+        // Reset the catalog surface so a pooled agent that later serves a LUW
+        // connection does not keep answering with the z/OS SQL.
+        zosCatalog = false;
     }
 
     @Override
@@ -164,7 +167,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<DatabaseInfo> listDatabases() {
         return unchecked(() -> {
             List<DatabaseInfo> result = new ArrayList<>();
-            String sql = "SELECT CURRENT_SERVER FROM SYSIBM.SYSDUMMY1";
+            // z/OS only accepts the special register spelling with a space;
+            // CURRENT_SERVER raises SQLCODE -206 (SQLERRMC=CURRENT_SERVER).
+            String sql = zosCatalog
+                ? "SELECT CURRENT SERVER FROM SYSIBM.SYSDUMMY1"
+                : "SELECT CURRENT_SERVER FROM SYSIBM.SYSDUMMY1";
             try (java.sql.Statement stmt = requireConnected().createStatement();
                  ResultSet rs = stmt.executeQuery(sql)) {
                 while (rs.next()) {
@@ -179,10 +186,15 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public List<String> listSchemas() {
         return unchecked(() -> {
             List<String> result = new ArrayList<>();
-            // SYSCAT does not exist on z/OS (SQLCODE -204); schemas live in
-            // SYSIBM.SYSSCHEMATA with a NAME column instead of SCHEMANAME.
+            // SYSCAT does not exist on z/OS (SQLCODE -204) and neither does
+            // SYSIBM.SYSSCHEMATA: only SYSSCHEMATA is absent while the three base
+            // catalogues that carry a schema column are not. z/OS also rejects
+            // "SELECT S FROM (...) T", so the branches stay a plain UNION.
             String sql = zosCatalog
-                ? "SELECT NAME FROM SYSIBM.SYSSCHEMATA ORDER BY NAME"
+                ? "SELECT DISTINCT CREATOR FROM SYSIBM.SYSTABLES"
+                    + " UNION SELECT DISTINCT CREATOR FROM SYSIBM.SYSVIEWS"
+                    + " UNION SELECT DISTINCT SCHEMA FROM SYSIBM.SYSROUTINES"
+                    + " ORDER BY 1"
                 : "SELECT SCHEMANAME FROM SYSCAT.SCHEMATA ORDER BY SCHEMANAME";
             try (java.sql.Statement stmt = requireConnected().createStatement();
                  ResultSet rs = stmt.executeQuery(sql)) {
@@ -231,6 +243,13 @@ public final class Db2Agent extends AbstractJdbcAgent {
         if (!normalized.includesTableLikeTypes()) {
             return List.of();
         }
+        // The constrained path is written against SYSCAT, which z/OS does not have.
+        // Rather than mirror the paging SQL for SYSIBM as well, filter the already
+        // correct z/OS listing in memory: a schema holds far less than the paging
+        // threshold, and this keeps one SQL dialect per catalog surface.
+        if (zosCatalog) {
+            return normalized.filterTables(listTables(schema));
+        }
         try {
             return queryConstrainedTables(schema, normalized);
         } catch (RuntimeException e) {
@@ -268,7 +287,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 result.add(new ObjectInfo(table.getName(), table.getTable_type(), schema, table.getComment(), table.getValid()));
             }
 
-            String sql = "SELECT PROCNAME, 'PROCEDURE' FROM SYSCAT.PROCEDURES WHERE PROCSCHEMA = ? ORDER BY PROCNAME";
+            // z/OS has no SYSCAT.PROCEDURES (-204) and keeps routines in
+            // SYSIBM.SYSROUTINES, whose schema column is SCHEMA rather than a
+            // SCHEMA-suffixed name like PROCSCHEMA.
+            String sql = zosCatalog
+                ? "SELECT NAME, 'PROCEDURE' FROM SYSIBM.SYSROUTINES WHERE SCHEMA = ? ORDER BY NAME"
+                : "SELECT PROCNAME, 'PROCEDURE' FROM SYSCAT.PROCEDURES WHERE PROCSCHEMA = ? ORDER BY PROCNAME";
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
                 try (ResultSet rs = stmt.executeQuery()) {
@@ -289,6 +313,11 @@ public final class Db2Agent extends AbstractJdbcAgent {
         }
         if (!includesSupportedObjects(normalized)) {
             return List.of();
+        }
+        // Same reasoning as listTables: this branch is SYSCAT-only, so filter the
+        // z/OS listing in memory instead of duplicating the SQL for SYSIBM.
+        if (zosCatalog) {
+            return normalized.filterObjects(listObjects(schema));
         }
         try {
             return queryConstrainedObjects(schema, normalized);
@@ -342,11 +371,50 @@ public final class Db2Agent extends AbstractJdbcAgent {
     public ObjectSource getObjectSource(String schema, String name, String objectType) {
         return unchecked(() -> {
             String normalizedType = objectType == null ? "" : objectType.trim().toUpperCase(Locale.ROOT);
+            String source;
+            if (zosCatalog) {
+                // z/OS keeps definitions in SYSIBM.SYSVIEWS / SYSIBM.SYSROUTINES,
+                // where the schema column is CREATOR for views and SCHEMA for
+                // routines. TEXT cannot be selected directly (SQLCODE -134), so it
+                // is narrowed with SUBSTR before the CAST.
+                //
+                // The two TEXT columns have very different declared sizes: the
+                // SYSVIEWS one is VARCHAR(1500) and the SYSROUTINES one is a LOB.
+                // A CAST batch wider than the declared length fails with -138
+                // (SQLSTATE 22011), so each branch uses its own bound. Views are
+                // stored one row per SEQNO, so their segments are concatenated;
+                // in practice a view fits in a single segment.
+                if ("VIEW".equals(normalizedType)) {
+                    String sql = "SELECT CAST(SUBSTR(TEXT,1,1500) AS VARCHAR(1500)) AS TXT "
+                        + "FROM SYSIBM.SYSVIEWS WHERE CREATOR = ? AND NAME = ? ORDER BY SEQNO";
+                    StringBuilder text = new StringBuilder();
+                    try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+                        stmt.setString(1, schema);
+                        stmt.setString(2, name);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            while (rs.next()) {
+                                text.append(coalesce(rs.getString(1)));
+                            }
+                        }
+                    }
+                    source = text.toString();
+                } else {
+                    String sql = "SELECT CAST(SUBSTR(TEXT,1,32704) AS VARCHAR(32704)) AS TXT "
+                        + "FROM SYSIBM.SYSROUTINES WHERE SCHEMA = ? AND NAME = ?";
+                    try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+                        stmt.setString(1, schema);
+                        stmt.setString(2, name);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            source = rs.next() ? coalesce(rs.getString(1)) : "";
+                        }
+                    }
+                }
+                return new ObjectSource(name, objectType, schema, source);
+            }
             // View definitions live in SYSCAT.VIEWS; SYSCAT.ROUTINES only covers procedures and functions.
             String sql = "VIEW".equals(normalizedType)
                 ? "SELECT TEXT FROM SYSCAT.VIEWS WHERE VIEWSCHEMA = ? AND VIEWNAME = ?"
                 : "SELECT TEXT FROM SYSCAT.ROUTINES WHERE ROUTINESCHEMA = ? AND ROUTINENAME = ?";
-            String source;
             try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                 stmt.setString(1, schema);
                 stmt.setString(2, name);
@@ -386,8 +454,13 @@ public final class Db2Agent extends AbstractJdbcAgent {
             List<ColumnInfo> result = new ArrayList<>();
             // z/OS spells the table schema TBCREATOR and keeps the ordinal in COLNO,
             // the same column names as LUW but under SYSIBM instead of SYSCAT.
+            // z/OS spells the column DEFAULT as a one-character source code ('N'
+            // none, 'Y' null, '1' constant, '4' integer, '3' decimal, ...) and keeps
+            // the value itself in DEFAULTVALUE. Selecting DEFAULT there returned
+            // 'N' as if it were the default, which also produced DEFAULT N in the
+            // generated DDL and made it fail with SQLCODE -104.
             String colSql = zosCatalog
-                ? "SELECT NAME, TYPENAME, NULLS, DEFAULT, LENGTH, SCALE, REMARKS "
+                ? "SELECT NAME, TYPENAME, NULLS, DEFAULTVALUE AS DEFAULT, LENGTH, SCALE, REMARKS "
                     + "FROM SYSIBM.SYSCOLUMNS WHERE TBCREATOR = ? AND TBNAME = ? ORDER BY COLNO"
                 : """
                 SELECT COLNAME, TYPENAME, NULLS, DEFAULT, LENGTH, SCALE, REMARKS
@@ -407,11 +480,16 @@ public final class Db2Agent extends AbstractJdbcAgent {
                         Integer scale = intObject(rs, "SCALE");
                         String dataType = formatDataType(typeName, length, scale);
 
+                        String defaultValue = trimNullable(metadataString(rs, "DEFAULT"));
+                        if (zosCatalog) {
+                            defaultValue = zosDefaultLiteral(typeName, defaultValue);
+                        }
+
                         result.add(new ColumnInfo(
                             name,
                             dataType,
                             "Y".equals(rs.getString("NULLS").trim()),
-                            trimNullable(metadataString(rs, "DEFAULT")),
+                            defaultValue,
                             pkColumns.contains(name),
                             null,
                             metadataString(rs, "REMARKS"),
@@ -1044,6 +1122,32 @@ public final class Db2Agent extends AbstractJdbcAgent {
         };
     }
 
+    /**
+     * z/OS stores DEFAULTVALUE as the bare literal text for every type: 'N' for
+     * a CHAR(1), '1' for a SMALLINT, '1900-01-01-...' for a TIMESTMP. Only the
+     * character and graphic families need quotes when the value is rendered as
+     * SQL; numbers, dates and timestamps are already valid literals. Without this
+     * the generated DDL said {@code DEFAULT N}, which z/OS rejects with -104.
+     */
+    private static String zosDefaultLiteral(String typeName, String value) {
+        if (value == null) {
+            return null;
+        }
+        String upper = typeName.toUpperCase(Locale.ROOT);
+        boolean needsQuotes = upper.startsWith("CHAR")
+            || upper.startsWith("VARCHAR")
+            || upper.startsWith("GRAPHIC")
+            || upper.startsWith("VARGRAPHIC")
+            || upper.startsWith("CLOB")
+            || upper.startsWith("DBCLOB");
+        if (!needsQuotes) {
+            return value;
+        }
+        // A character default is stored unquoted, so any single quote it contains
+        // is data and must be doubled for the SQL literal.
+        return "'" + value.replace("'", "''") + "'";
+    }
+
     private static Integer intObject(ResultSet rs, String column) throws Exception {
         Object value = rs.getObject(column);
         return value == null ? null : ((Number) value).intValue();
@@ -1091,7 +1195,13 @@ public final class Db2Agent extends AbstractJdbcAgent {
     }
 
     private static String trimNullable(String value) {
-        return value == null ? null : value.trim();
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        // z/OS reports "no default" as an empty DEFAULTVALUE; report that as
+        // absent rather than as an empty default expression.
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     private static String trimToNull(String value) {
