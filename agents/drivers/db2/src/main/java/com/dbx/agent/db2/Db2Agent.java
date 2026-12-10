@@ -731,41 +731,42 @@ public final class Db2Agent extends AbstractJdbcAgent {
         return unchecked(() -> {
             List<ForeignKeyInfo> result = new ArrayList<>();
             if (zosCatalog) {
-                // z/OS describes relationships in SYSIBM.SYSRELS / SYSIBM.SYSFOREIGNKEYS.
-                // SYSFOREIGNKEYS only stores the referencing side, so ref_column stays
-                // empty; resolving it would need the referenced table's primary index.
-                String relSql = "SELECT RELNAME, REFTBNAME FROM SYSIBM.SYSRELS "
-                    + "WHERE CREATOR = ? AND TBNAME = ? ORDER BY RELNAME";
-                String fkSql = "SELECT COLNAME FROM SYSIBM.SYSFOREIGNKEYS "
-                    + "WHERE RELNAME = ? AND CREATOR = ? AND TBNAME = ? ORDER BY COLSEQ";
-                try (PreparedStatement relStmt = requireConnected().prepareStatement(relSql)) {
-                    relStmt.setString(1, schema);
-                    relStmt.setString(2, table);
-                    List<Object[]> relationships = new ArrayList<>();
-                    try (ResultSet rs = relStmt.executeQuery()) {
+                // z/OS describes relationships in SYSIBM.SYSRELS / SYSIBM.SYSFOREIGNKEYS,
+                // and SYSFOREIGNKEYS only stores the referencing side. The referenced
+                // column comes from the referenced table's primary key, joined by COLSEQ.
+                //
+                // The primary key is read from SYSINDEXES (UNIQUERULE 'P') rather than
+                // SYSTABCONST: on this subsystem 8856 of 8859 SYSRELS rows have a blank
+                // IXNAME, and some tables (VNPK_WEIGHT_FORMAT) have a primary index with
+                // no SYSTABCONST row at all. SYSTABCONST alone resolves 38 of 39 columns.
+                //
+                // The referenced table is looked up by name across schemas (the GROUP BY
+                // collapse picks one owner) because the constraint is registered under a
+                // different schema than REFTBCREATOR names for several tables. Without
+                // the collapse the join multiplies rows, since one table name can have a
+                // primary index in a dozen schemas.
+                String sql = "SELECT R.RELNAME, R.REFTBNAME, F.COLNAME AS FK_COL, K.COLNAME AS REF_COL "
+                    + "FROM SYSIBM.SYSRELS R "
+                    + "JOIN SYSIBM.SYSFOREIGNKEYS F ON F.RELNAME = R.RELNAME "
+                    + "AND F.CREATOR = R.CREATOR AND F.TBNAME = R.TBNAME "
+                    + "LEFT JOIN (SELECT TBNAME, MIN(TBCREATOR) AS CRE FROM SYSIBM.SYSINDEXES "
+                    + "WHERE UNIQUERULE = 'P' GROUP BY TBNAME) G ON G.TBNAME = R.REFTBNAME "
+                    + "LEFT JOIN SYSIBM.SYSINDEXES I ON I.TBNAME = G.TBNAME "
+                    + "AND I.TBCREATOR = G.CRE AND I.UNIQUERULE = 'P' "
+                    + "LEFT JOIN SYSIBM.SYSKEYS K ON K.IXNAME = I.NAME "
+                    + "AND K.IXCREATOR = I.CREATOR AND K.COLSEQ = F.COLSEQ "
+                    + "WHERE R.CREATOR = ? AND R.TBNAME = ? ORDER BY R.RELNAME, F.COLSEQ";
+                try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+                    stmt.setString(1, schema);
+                    stmt.setString(2, table);
+                    try (ResultSet rs = stmt.executeQuery()) {
                         while (rs.next()) {
-                            relationships.add(new Object[] {rs.getString(1).trim(), rs.getString(2).trim()});
-                        }
-                    }
-                    try (PreparedStatement fkStmt = requireConnected().prepareStatement(fkSql)) {
-                        for (Object[] rel : relationships) {
-                            String relName = (String) rel[0];
-                            fkStmt.setString(1, relName);
-                            fkStmt.setString(2, schema);
-                            // RELNAME is only unique per table on z/OS: generated names
-                            // such as IDENT repeat across tables in one schema, so
-                            // TBNAME is required or columns leak between tables.
-                            fkStmt.setString(3, table);
-                            try (ResultSet rs = fkStmt.executeQuery()) {
-                                while (rs.next()) {
-                                    result.add(new ForeignKeyInfo(
-                                        relName,
-                                        trimToEmpty(rs.getString(1)).trim(),
-                                        (String) rel[1],
-                                        ""
-                                    ));
-                                }
-                            }
+                            result.add(new ForeignKeyInfo(
+                                trimToEmpty(rs.getString(1)).trim(),
+                                trimToEmpty(rs.getString(3)).trim(),
+                                trimToEmpty(rs.getString(2)).trim(),
+                                trimToEmpty(rs.getString(4)).trim()
+                            ));
                         }
                     }
                 }

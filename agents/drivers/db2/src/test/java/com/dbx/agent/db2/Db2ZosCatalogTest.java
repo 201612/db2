@@ -1,6 +1,7 @@
 package com.dbx.agent.db2;
 
 import com.dbx.agent.ColumnInfo;
+import com.dbx.agent.ForeignKeyInfo;
 import com.dbx.agent.MetadataListConstraints;
 import com.dbx.agent.ObjectSource;
 import com.dbx.agent.TableInfo;
@@ -176,6 +177,54 @@ class Db2ZosCatalogTest {
         assertEquals("ITEM", tables.get(0).getName());
         assertTrue(captured.stream().noneMatch(sql -> sql.contains("SYSCAT")),
             "the z/OS listing must never reach SYSCAT: " + captured);
+    }
+
+    @Test
+    void zosForeignKeysResolveTheReferencedColumnFromThePrimaryIndex() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(
+                row("RELNAME", "DEPT¥NBR", "REFTBNAME", "SUBCLASS_FINELINE",
+                    "FK_COL", "DEPT_NBR", "REF_COL", "DEPT_NBR"),
+                row("RELNAME", "DEPT¥NBR", "REFTBNAME", "SUBCLASS_FINELINE",
+                    "FK_COL", "SUBCLASS_NBR", "REF_COL", "SUBCLASS_NBR"),
+                // The referenced table has no primary constraint in the catalog, so
+                // the referenced column stays empty instead of dropping the row.
+                row("RELNAME", "VNPK¥WEI", "REFTBNAME", "VNPK_WEIGHT_FORMAT",
+                    "FK_COL", "VNPK_WEIGHT_FMT_CD", "REF_COL", ""))));
+
+        List<ForeignKeyInfo> keys = agent.listForeignKeys("CNITEM", "ITEM");
+
+        assertEquals(3, keys.size());
+        assertEquals("SUBCLASS_FINELINE", keys.get(0).getRef_table());
+        assertEquals("DEPT_NBR", keys.get(0).getRef_column());
+        assertEquals("SUBCLASS_NBR", keys.get(1).getRef_column());
+        assertEquals("VNPK_WEIGHT_FORMAT", keys.get(2).getRef_table());
+        assertEquals("", keys.get(2).getRef_column());
+    }
+
+    @Test
+    void zosForeignKeyLookupUsesThePrimaryIndexNotSysRelIxname() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured, rows()));
+
+        agent.listForeignKeys("CNITEM", "ITEM");
+
+        String sql = captured.get(0);
+        // 8856 of 8859 SYSRELS rows on this subsystem have a blank IXNAME, so the
+        // referenced column has to come from the primary index of the referenced table.
+        assertTrue(sql.contains("UNIQUERULE = 'P'"), sql);
+        assertTrue(sql.contains("K.COLSEQ = F.COLSEQ"), sql);
+        assertFalse(sql.contains("R.IXNAME"), sql);
+        // One table name has a primary index in many schemas; without the collapse the
+        // join multiplies rows.
+        assertTrue(sql.contains("GROUP BY TBNAME"), sql);
+        // A single round trip: the previous version issued one query per relationship.
+        assertEquals(1, captured.size());
     }
 
     @Test
