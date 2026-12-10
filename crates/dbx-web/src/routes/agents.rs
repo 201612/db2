@@ -39,7 +39,8 @@ pub struct AgentTypeRequest {
 /// failed with "Unknown driver type: db2-zos". Profiles declare their real agent
 /// key in the manifest, so consult it instead of trusting the request.
 fn resolve_install_key(requested: &str) -> String {
-    let lowered = requested.trim().to_ascii_lowercase();
+    let trimmed = requested.trim();
+    let lowered = trimmed.to_ascii_lowercase();
     for entry in dbx_core::database_manifest::entries() {
         if let Some(profile) =
             entry.driver_profiles.iter().find(|profile| profile.profile.eq_ignore_ascii_case(&lowered))
@@ -47,7 +48,9 @@ fn resolve_install_key(requested: &str) -> String {
             return profile.package_key.clone().unwrap_or_else(|| profile.agent_key.clone());
         }
     }
-    requested.to_string()
+    // The registry keys are exact, so a padded request would fail with
+    // "Unknown driver type:  db2". Return the trimmed request, not the original.
+    trimmed.to_string()
 }
 
 #[derive(Deserialize)]
@@ -552,6 +555,15 @@ mod tests {
         // A real driver key has no matching profile and passes through untouched.
         assert_eq!(resolve_install_key("mysql"), "mysql");
         assert_eq!(resolve_install_key("informix"), "informix");
+    }
+
+    #[test]
+    fn install_key_trims_a_padded_request_before_using_it_as_a_registry_key() {
+        // The registry keys are exact, so a padded request otherwise reached it as
+        // "Unknown driver type:  db2" - the leading blank was the whole difference.
+        assert_eq!(resolve_install_key(" db2 "), "db2");
+        assert_eq!(resolve_install_key("\tmysql\n"), "mysql");
+        assert_eq!(resolve_install_key("  db2-zos  "), "db2");
     }
 
     #[test]

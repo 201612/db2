@@ -460,7 +460,8 @@ public final class Db2Agent extends AbstractJdbcAgent {
             // 'N' as if it were the default, which also produced DEFAULT N in the
             // generated DDL and made it fail with SQLCODE -104.
             String colSql = zosCatalog
-                ? "SELECT NAME, TYPENAME, NULLS, DEFAULTVALUE AS DEFAULT, LENGTH, SCALE, REMARKS "
+                ? "SELECT NAME, TYPENAME, COLTYPE, NULLS, DEFAULTVALUE AS DEFAULT, DEFAULT AS DEFAULT_SOURCE, "
+                    + "LENGTH, SCALE, REMARKS "
                     + "FROM SYSIBM.SYSCOLUMNS WHERE TBCREATOR = ? AND TBNAME = ? ORDER BY COLNO"
                 : """
                 SELECT COLNAME, TYPENAME, NULLS, DEFAULT, LENGTH, SCALE, REMARKS
@@ -475,14 +476,24 @@ public final class Db2Agent extends AbstractJdbcAgent {
                     while (rs.next()) {
                         // z/OS calls the column NAME; LUW calls it COLNAME.
                         String name = (zosCatalog ? rs.getString(1) : rs.getString("COLNAME")).trim();
-                        String typeName = rs.getString(2).trim();
+                        String typeName = zosCatalog ? zosTypeName(rs) : rs.getString(2).trim();
                         Integer length = intObject(rs, "LENGTH");
                         Integer scale = intObject(rs, "SCALE");
                         String dataType = formatDataType(typeName, length, scale);
 
-                        String defaultValue = trimNullable(metadataString(rs, "DEFAULT"));
+                        String rawDefault = metadataString(rs, "DEFAULT");
+                        String defaultValue;
                         if (zosCatalog) {
-                            defaultValue = zosDefaultLiteral(typeName, defaultValue);
+                            // DEFAULT is a source code on z/OS, not the value: the
+                            // text lives in DEFAULTVALUE. Both are needed to tell a
+                            // blank constant from "no default", so the value is not
+                            // trimmed here - a CHAR default of ' ' is real data.
+                            defaultValue = zosDefaultLiteral(
+                                typeName,
+                                metadataString(rs, "DEFAULT_SOURCE"),
+                                rawDefault);
+                        } else {
+                            defaultValue = trimNullable(rawDefault);
                         }
 
                         result.add(new ColumnInfo(
@@ -736,9 +747,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 // column comes from the referenced table's primary key, joined by COLSEQ.
                 //
                 // The primary key is read from SYSINDEXES (UNIQUERULE 'P') rather than
-                // SYSTABCONST: on this subsystem 8856 of 8859 SYSRELS rows have a blank
-                // IXNAME, and some tables (VNPK_WEIGHT_FORMAT) have a primary index with
-                // no SYSTABCONST row at all. SYSTABCONST alone resolves 38 of 39 columns.
+                // SYSTABCONST: on the subsystems seen so far nearly every SYSRELS row has
+                // a blank IXNAME, and some tables have a primary index with no
+                // SYSTABCONST row at all, which silently drops the referenced column.
                 //
                 // The referenced table is looked up by name across schemas (the GROUP BY
                 // collapse picks one owner) because the constraint is registered under a
@@ -1124,29 +1135,103 @@ public final class Db2Agent extends AbstractJdbcAgent {
     }
 
     /**
-     * z/OS stores DEFAULTVALUE as the bare literal text for every type: 'N' for
-     * a CHAR(1), '1' for a SMALLINT, '1900-01-01-...' for a TIMESTMP. Only the
-     * character and graphic families need quotes when the value is rendered as
-     * SQL; numbers, dates and timestamps are already valid literals. Without this
-     * the generated DDL said {@code DEFAULT N}, which z/OS rejects with -104.
+     * Read a z/OS column's data type.
+     *
+     * <p>z/OS puts the type in TYPENAME, but it is blank for a large part of the
+     * catalog - tens of thousands of columns, every one of which has COLTYPE
+     * set. When TYPENAME is blank the generated DDL lost the type entirely and
+     * rendered a bare value where the type should be, so the DDL did not run.
+     * COLTYPE is the same value padded, so it is the fallback.
      */
-    private static String zosDefaultLiteral(String typeName, String value) {
+    private static String zosTypeName(ResultSet rs) throws SQLException {
+        String typeName = rs.getString("TYPENAME");
+        if (typeName != null && !typeName.trim().isEmpty()) {
+            return typeName.trim();
+        }
+        String colType = rs.getString("COLTYPE");
+        return colType == null ? "" : colType.trim();
+    }
+
+    /**
+     * Convert a z/OS column default into a SQL literal.
+     *
+     * <p>z/OS splits the information across two columns, and both matter:
+     * {@code DEFAULT} is a source code and {@code DEFAULTVALUE} is the text. The
+     * code decides how that text has to be read, so this method takes both.
+     *
+     * <ul>
+     *   <li>{@code N} - no default. {@code DEFAULTVALUE} is blank or a single
+     *       blank used as a filler; report absent, not an empty literal.</li>
+     *   <li>{@code Y} - no constant default either. Most of these columns are
+     *       NOT NULL, where a NULL default would be contradictory, so Y is not
+     *       "DEFAULT NULL" here; the value column is filler in both cases.</li>
+     *   <li>{@code 1 3 4 5} - a constant. The text is the literal, and whether
+     *       it needs quotes depends on the type. A {@code CHAR(1)} default of
+     *       {@code ' '} is real data and must survive as {@code ' '}, so this
+     *       branch never treats a blank as absent.</li>
+     *   <li>{@code a} - a special register such as CURRENT SQLID. The text is
+     *       an SQL expression and must not be quoted, or it becomes the string
+     *       literal 'CURRENT SQLID'.</li>
+     * </ul>
+     */
+    private static String zosDefaultLiteral(String typeName, String defaultCode, String value) {
         if (value == null) {
             return null;
         }
-        String upper = typeName.toUpperCase(Locale.ROOT);
-        boolean needsQuotes = upper.startsWith("CHAR")
-            || upper.startsWith("VARCHAR")
-            || upper.startsWith("GRAPHIC")
-            || upper.startsWith("VARGRAPHIC")
-            || upper.startsWith("CLOB")
-            || upper.startsWith("DBCLOB");
-        if (!needsQuotes) {
-            return value;
+        String code = defaultCode == null ? "" : defaultCode.trim();
+        // N and Y both mean "no constant default"; DEFAULTVALUE is filler in
+        // both cases, so anything read from it would be invented.
+        if ("N".equals(code) || "Y".equals(code)) {
+            return null;
         }
-        // A character default is stored unquoted, so any single quote it contains
-        // is data and must be doubled for the SQL literal.
-        return "'" + value.replace("'", "''") + "'";
+        // A special register is already an SQL expression.
+        if ("a".equals(code)) {
+            String expression = value.trim();
+            return expression.isEmpty() ? null : expression;
+        }
+        String upper = typeName.toUpperCase(Locale.ROOT);
+        if (value.trim().isEmpty() && !isCharacterType(upper)) {
+            // A blank is not a literal for these types: a TIMESTMP default of
+            // '' or ' ' fails with SQLCODE -180, and a numeric one is
+            // meaningless. An empty DEFAULTVALUE therefore means the column has
+            // no default to render. Without this a TIMESTMP column came out as
+            // DEFAULT '' and the generated DDL did not run.
+            return null;
+        }
+        if (needsQuotedDefault(upper)) {
+            // Character defaults are stored unquoted, so any single quote in the
+            // text is data and has to be doubled. Trimming would drop a blank
+            // padding default, which is a valid value for CHAR.
+            return "'" + value.replace("'", "''") + "'";
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /**
+     * Whether a default of this type must be quoted to be a valid literal.
+     *
+     * <p>Character and graphic families always need quotes. DATE, TIME and
+     * TIMESTAMP need them too: z/OS stores them as {@code 1900-01-01},
+     * {@code 00.00.00} and {@code 1900-01-01-01.01.01.000001}, and bare those
+     * are arithmetic or a syntax error rather than a temporal literal - a bare
+     * {@code 1900-01-01} evaluates to 1898. Numbers stay bare.
+     */
+    private static boolean needsQuotedDefault(String upperTypeName) {
+        return isCharacterType(upperTypeName)
+            || upperTypeName.startsWith("DATE")
+            || upperTypeName.startsWith("TIME")
+            || upperTypeName.startsWith("TIMESTMP")
+            || upperTypeName.startsWith("TIMESTAMP");
+    }
+
+    private static boolean isCharacterType(String upperTypeName) {
+        return upperTypeName.startsWith("CHAR")
+            || upperTypeName.startsWith("VARCHAR")
+            || upperTypeName.startsWith("GRAPHIC")
+            || upperTypeName.startsWith("VARGRAPHIC")
+            || upperTypeName.startsWith("CLOB")
+            || upperTypeName.startsWith("DBCLOB");
     }
 
     private static Integer intObject(ResultSet rs, String column) throws Exception {
@@ -1196,13 +1281,7 @@ public final class Db2Agent extends AbstractJdbcAgent {
     }
 
     private static String trimNullable(String value) {
-        if (value == null) {
-            return null;
-        }
-        String trimmed = value.trim();
-        // z/OS reports "no default" as an empty DEFAULTVALUE; report that as
-        // absent rather than as an empty default expression.
-        return trimmed.isEmpty() ? null : trimmed;
+        return value == null ? null : value.trim();
     }
 
     private static String trimToNull(String value) {
