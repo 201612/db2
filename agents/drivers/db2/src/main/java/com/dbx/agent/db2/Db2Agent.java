@@ -221,11 +221,7 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 try (ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
                         String db2Type = rs.getString(2).trim();
-                        String type = switch (db2Type) {
-                            case "T" -> "TABLE";
-                            case "V" -> "VIEW";
-                            default -> db2Type;
-                        };
+                        String type = zosTableType(db2Type);
                         result.add(new TableInfo(rs.getString(1).trim(), type, metadataString(rs, 3)));
                     }
                 }
@@ -1131,6 +1127,26 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 yield length != null ? typeName + "(" + length + ")" : typeName;
             }
             default -> typeName;
+        };
+    }
+
+    /**
+     * Translate a z/OS table type code into the label the tree renders.
+     *
+     * <p>{@link #ZOS_TABLE_TYPES} admits six codes, and returning the raw letter
+     * for the four that are not T or V shows "A", "M" and "X" in the object
+     * tree. `A` is an alias and `M` is a materialized query table; reporting them
+     * by name keeps an MQT recognisable as the materialized view it is.
+     */
+    private static String zosTableType(String value) {
+        String zosType = value == null ? "" : value.trim();
+        return switch (zosType) {
+            case "T" -> "TABLE";
+            case "V" -> "VIEW";
+            case "A" -> "ALIAS";
+            case "M" -> "MATERIALIZED VIEW";
+            case "X" -> "AUXILIARY TABLE";
+            default -> zosType;
         };
     }
 
