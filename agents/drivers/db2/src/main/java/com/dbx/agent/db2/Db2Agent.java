@@ -71,7 +71,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
      * the catalog probe and a LUW connection never runs the z/OS branches.
      */
     private static final String ZOS_DRIVER_PROFILE = "db2-zos";
-    /** SYSIBM.SYSTABLES.TYPE values DBX surfaces on z/OS; G is a global temp table. */
+    /**
+     * SYSIBM.SYSTABLES.TYPE values DBX surfaces on z/OS. Every code here must
+     * have a branch in {@link #zosTableType}: a code without one reaches the
+     * client as a bare letter, and "G" is additionally dropped by any table-type
+     * filter because it normalises to no known kind.
+     */
     private static final String ZOS_TABLE_TYPES = "'T','V','A','M','X','G'";
     /**
      * SYSIBM.SYSINDEXES.UNIQUERULE values that make an index unique, verified
@@ -1134,9 +1139,17 @@ public final class Db2Agent extends AbstractJdbcAgent {
      * Translate a z/OS table type code into the label the tree renders.
      *
      * <p>{@link #ZOS_TABLE_TYPES} admits six codes, and returning the raw letter
-     * for the four that are not T or V shows "A", "M" and "X" in the object
-     * tree. `A` is an alias and `M` is a materialized query table; reporting them
-     * by name keeps an MQT recognisable as the materialized view it is.
+     * for the five that are not T or V shows "A", "M", "X" and "G" in the object
+     * tree. `A` is an alias, `M` is a materialized query table and `G` is a
+     * declared global temporary table; reporting them by name keeps an MQT
+     * recognisable as the materialized view it is.
+     *
+     * <p>The `G` label deliberately ends in "TABLE". {@code MetadataListConstraints}
+     * normalises a table type by looking for "MATERIALIZED"/"TABLE"/"VIEW", so
+     * "GLOBAL TEMPORARY" would normalise to itself and then be dropped by every
+     * table-type filter - the table would appear unfiltered and vanish as soon as
+     * the user picked "tables only". "GLOBAL TEMPORARY TABLE" normalises to
+     * TABLE and survives.
      */
     private static String zosTableType(String value) {
         String zosType = value == null ? "" : value.trim();
@@ -1146,6 +1159,7 @@ public final class Db2Agent extends AbstractJdbcAgent {
             case "A" -> "ALIAS";
             case "M" -> "MATERIALIZED VIEW";
             case "X" -> "AUXILIARY TABLE";
+            case "G" -> "GLOBAL TEMPORARY TABLE";
             default -> zosType;
         };
     }

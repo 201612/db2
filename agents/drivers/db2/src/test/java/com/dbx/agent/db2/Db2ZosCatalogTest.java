@@ -205,6 +205,55 @@ class Db2ZosCatalogTest {
     }
 
     @Test
+    void zosTableListingLabelsEveryTypeCodeItAdmits() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(
+                row("NAME", "BASE_TABLE", "TYPE", "T", "REMARKS", ""),
+                row("NAME", "ORDER_VIEW", "TYPE", "V", "REMARKS", ""),
+                row("NAME", "ORDER_ALIAS", "TYPE", "A", "REMARKS", ""),
+                row("NAME", "SALES_MQT", "TYPE", "M", "REMARKS", ""),
+                row("NAME", "XML_AUX", "TYPE", "X", "REMARKS", ""),
+                row("NAME", "SESSION_TMP", "TYPE", "G", "REMARKS", ""))));
+
+        List<TableInfo> tables = agent.listTables("APP");
+
+        // Pin every code in ZOS_TABLE_TYPES. A code with no branch in
+        // zosTableType reaches the client as a bare letter; "G" did exactly that
+        // and was additionally dropped by any table-type filter.
+        assertEquals("TABLE", tables.get(0).getTable_type());
+        assertEquals("VIEW", tables.get(1).getTable_type());
+        assertEquals("ALIAS", tables.get(2).getTable_type());
+        assertEquals("MATERIALIZED VIEW", tables.get(3).getTable_type());
+        assertEquals("AUXILIARY TABLE", tables.get(4).getTable_type());
+        assertEquals("GLOBAL TEMPORARY TABLE", tables.get(5).getTable_type(),
+            "the G label must end in TABLE so type filtering keeps the row");
+    }
+
+    @Test
+    void zosGlobalTemporaryTableSurvivesATableTypeFilter() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(
+                row("NAME", "SESSION_TMP", "TYPE", "G", "REMARKS", ""),
+                row("NAME", "BASE_TABLE", "TYPE", "T", "REMARKS", ""))));
+
+        List<TableInfo> tables = agent.listTables("APP",
+            new MetadataListConstraints(null, null, null, List.of("TABLE")));
+
+        // MetadataListConstraints normalises a type by looking for TABLE/VIEW, so
+        // a bare "G" or a "GLOBAL TEMPORARY" label would be filtered out here
+        // while still appearing in the unfiltered listing.
+        assertEquals(2, tables.size(), "a global temporary table is still a table");
+        assertEquals("SESSION_TMP", tables.get(0).getName());
+        assertEquals("BASE_TABLE", tables.get(1).getName());
+    }
+
+    @Test
     void zosForeignKeysResolveTheReferencedColumnFromThePrimaryIndex() {
         Db2Agent agent = new Db2Agent();
         zosCatalog(agent);
