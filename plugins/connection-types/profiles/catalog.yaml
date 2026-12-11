@@ -538,6 +538,14 @@ profiles:
     user: db2inst1
     category: sql
     pickerLabel: DB2
+  - id: db2-zos
+    dbType: db2
+    label: IBM DB2 z/OS
+    icon: db2
+    port: 50000
+    user: ""
+    category: sql
+    pickerLabel: DB2 z/OS
   - id: informix
     dbType: informix
     label: Informix
