@@ -37,18 +37,6 @@ public final class JsonRpcServer {
             (JsonSerializer<BigInteger>) (value, type, context) -> new JsonPrimitive(value.toString())
         )
         .create();
-    /** Same adapters as {@link #gson} but keeps explicit JSON nulls on the wire. */
-    private final Gson nullResultGson = new GsonBuilder()
-        .serializeNulls()
-        .registerTypeAdapter(
-            BigDecimal.class,
-            (JsonSerializer<BigDecimal>) (value, type, context) -> new JsonPrimitive(value.toPlainString())
-        )
-        .registerTypeAdapter(
-            BigInteger.class,
-            (JsonSerializer<BigInteger>) (value, type, context) -> new JsonPrimitive(value.toString())
-        )
-        .create();
     private ConnectParams lastConnectParams;
     private long lastConnectionValidationTimeMillis;
     private NativeJobSession nativeJobSession;
@@ -97,17 +85,7 @@ public final class JsonRpcServer {
         try {
             validateTypedDebugWire(line, req);
             Object result = dispatch(method, params);
-            // Gson drops a null member from a JsonObject unless serializeNulls is
-            // on, so a method that legitimately returns null (e.g. get_table_comment
-            // for a table without a comment) used to emit a response with neither
-            // 'result' nor 'error'. Clients then reported a contract error instead
-            // of "no comment".
-            JsonElement resultElement = gson.toJsonTree(result);
-            if (resultElement == null || resultElement.isJsonNull()) {
-                response.add("result", JsonNull.INSTANCE);
-                return nullResultGson.toJson(response);
-            }
-            response.add("result", resultElement);
+            response.add("result", gson.toJsonTree(result));
             return gson.toJson(response);
         } catch (Throwable e) {
             JsonObject error = new JsonObject();
