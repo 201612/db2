@@ -143,6 +143,18 @@ public final class Db2Agent extends AbstractJdbcAgent {
     private static final Set<String> KNOWN_DEFAULT_CODES =
         Set.of("1", "3", "4", "A", "B", "D", "E", "F", "I", "J", "K", "L", "Q", "R", "X", "d");
 
+    /**
+     * The codes whose value comes from the column type rather than from
+     * DEFAULTVALUE, and whose DEFAULTVALUE is therefore blank.
+     *
+     * <p>Separated from {@link #KNOWN_DEFAULT_CODES} because a blank means
+     * opposite things for the two groups: on a generated code it says "nothing to
+     * render", while on a constant code over a character column it is a real
+     * blank default (175 columns in a live catalog).
+     */
+    private static final Set<String> GENERATED_DEFAULT_CODES =
+        Set.of("A", "B", "D", "E", "F", "I", "J", "K", "L", "Q", "R", "X", "d");
+
     /** Set once per connection; every z/OS metadata query branches on it. */
     private volatile boolean zosCatalog;
 
@@ -210,6 +222,12 @@ public final class Db2Agent extends AbstractJdbcAgent {
 
     @Override
     public String getExplainInfo(String sql, String database, String schema, int timeoutSecs, String mode) {
+        // z/OS has no EXPLAIN_INSTANCE/EXPLAIN_OPERATOR and needs per-user
+        // PLAN_TABLE objects, so the LUW reader cannot run there. See
+        // Db2ExplainPlan.unsupportedOnZos for what a real implementation needs.
+        if (zosCatalog) {
+            return Db2ExplainPlan.unsupportedOnZos();
+        }
         return unchecked(() -> Db2ExplainPlan.read(requireConnected(), sql, schema, timeoutSecs, mode));
     }
     @Override
@@ -460,11 +478,29 @@ public final class Db2Agent extends AbstractJdbcAgent {
                         }
                     }
                 } else {
-                    String sql = "SELECT CAST(SUBSTR(TEXT,1,32704) AS VARCHAR(32704)) AS TXT "
-                        + "FROM SYSIBM.SYSROUTINES WHERE SCHEMA = ? AND NAME = ?";
+                    // Same padding problem as the view branch, and the same fix:
+                    // without RTRIM every procedure source came back as exactly
+                    // 32704 characters (definition + blanks). RTRIM has to wrap the
+                    // CAST, not the LOB: SYSIBM.SYSROUTINES.TEXT is a LOB there and
+                    // RTRIM(TEXT) itself fails with SQLCODE -171 (SQLERRMC=1;RTRIM).
+                    //
+                    // SYSIBM.SYSROUTINES holds functions and procedures in one
+                    // table, so SCHEMA/NAME alone can return the wrong routine: 17
+                    // names in a live catalog are overloaded, and SYSTOOLS.REG_MATCHES
+                    // has two functions with different sources (485 and 523 bytes).
+                    // ROUTINETYPE narrows it to the kind the caller opened; the
+                    // ORDER BY then prefers a member that actually carries source,
+                    // because 206 of 209 procedures have TEXT and a specific name
+                    // without it must not win over one that has.
+                    String routineType = "PROCEDURE".equals(normalizedType) ? "P" : "F";
+                    String sql = "SELECT RTRIM(CAST(SUBSTR(TEXT,1,32704) AS VARCHAR(32704))) AS TXT "
+                        + "FROM SYSIBM.SYSROUTINES WHERE SCHEMA = ? AND NAME = ? AND ROUTINETYPE = ? "
+                        + "ORDER BY CASE WHEN TEXT IS NULL THEN 1 ELSE 0 END, SPECIFICNAME "
+                        + "FETCH FIRST 1 ROWS ONLY";
                     try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
                         stmt.setString(1, schema);
                         stmt.setString(2, name);
+                        stmt.setString(3, routineType);
                         try (ResultSet rs = stmt.executeQuery()) {
                             source = rs.next() ? coalesce(rs.getString(1)) : "";
                         }
@@ -859,12 +895,27 @@ public final class Db2Agent extends AbstractJdbcAgent {
                 // which silently drops the referenced column. IXNAME/IXOWNER would name
                 // the parent key index directly, but on this platform they are blank for
                 // all but 3 of 8859 SYSRELS rows, so the primary index is used instead.
+                //
+                // UNIQUERULE 'P' means "unique with no nullable key", not "the declared
+                // primary key", so a parent can carry more than one and a plain join
+                // would multiply every FK row with the wrong referenced column. A live
+                // catalog has no such table (0 of them), but the pick is made
+                // deterministic anyway: the aggregate below yields one index name per
+                // parent, so at most one index joins.
+                //
+                // It has to be a grouped derived table, not a correlated subquery in
+                // the ON clause: z/OS rejects that with SQLCODE -338 (SQLSTATE 42972).
+                // Verified against the live catalog, where the grouped form returns
+                // the referenced column the plain join does.
                 String sql = "SELECT R.RELNAME, R.REFTBNAME, F.COLNAME AS FK_COL, K.COLNAME AS REF_COL "
                     + "FROM SYSIBM.SYSRELS R "
                     + "JOIN SYSIBM.SYSFOREIGNKEYS F ON F.RELNAME = R.RELNAME "
                     + "AND F.CREATOR = R.CREATOR AND F.TBNAME = R.TBNAME "
-                    + "LEFT JOIN SYSIBM.SYSINDEXES I ON I.TBNAME = R.REFTBNAME "
-                    + "AND I.TBCREATOR = R.REFTBCREATOR AND I.UNIQUERULE = 'P' "
+                    + "LEFT JOIN (SELECT TBCREATOR, TBNAME, MIN(NAME) AS IXNAME FROM SYSIBM.SYSINDEXES "
+                    + "  WHERE UNIQUERULE = 'P' GROUP BY TBCREATOR, TBNAME) P "
+                    + "  ON P.TBCREATOR = R.REFTBCREATOR AND P.TBNAME = R.REFTBNAME "
+                    + "LEFT JOIN SYSIBM.SYSINDEXES I ON I.TBCREATOR = P.TBCREATOR "
+                    + "  AND I.TBNAME = P.TBNAME AND I.NAME = P.IXNAME "
                     + "LEFT JOIN SYSIBM.SYSKEYS K ON K.IXNAME = I.NAME "
                     + "AND K.IXCREATOR = I.CREATOR AND K.COLSEQ = F.COLSEQ "
                     + "WHERE R.CREATOR = ? AND R.TBNAME = ? ORDER BY R.RELNAME, F.COLSEQ";
@@ -1374,10 +1425,9 @@ public final class Db2Agent extends AbstractJdbcAgent {
             case "DOUBLE" -> new ZosType("DOUBLE", null, null, null);
             case "DATE" -> new ZosType("DATE", null, null, null);
             case "TIME" -> new ZosType("TIME", null, null, null);
-            case "TIMESTMP", "TIMESTAMP" ->
-                new ZosType(withPrecision("TIMESTAMP", scale, null), null, null, null);
+            case "TIMESTMP", "TIMESTAMP" -> new ZosType(withTimestampPrecision("TIMESTAMP", scale), null, null, null);
             case "TIMESTZ" ->
-                new ZosType(withPrecision("TIMESTAMP", scale, null) + " WITH TIME ZONE", null, null, null);
+                new ZosType(withTimestampPrecision("TIMESTAMP", scale) + " WITH TIME ZONE", null, null, null);
             case "ROWID" -> new ZosType("ROWID", null, null, null);
             case "XML" -> new ZosType("XML", null, null, null);
             default -> new ZosType(upper, null, null, null);
@@ -1395,6 +1445,27 @@ public final class Db2Agent extends AbstractJdbcAgent {
         return scale != null && scale > 0
             ? sqlType + "(" + precision + "," + scale + ")"
             : sqlType + "(" + precision + ")";
+    }
+
+    /**
+     * Timestamp fractional-seconds precision, where zero is a real value.
+     *
+     * <p>{@link #withPrecision} drops a non-positive scale, which is right for
+     * DECIMAL (a scale of 0 is just an integer) but wrong here: for a timestamp
+     * the single argument <em>is</em> the precision, so TIMESTAMP(0) and a bare
+     * TIMESTAMP are different types. z/OS stores that precision in SCALE, and
+     * rendering scale 0 as unparameterised silently produced TIMESTAMP(6),
+     * because DB2 defaults a bare TIMESTAMP to 6 fractional digits.
+     *
+     * <p>A live catalog has no scale-0 TIMESTMP (9220 columns at scale 6, 276 at
+     * 12, 1 at 10), so this is a correctness fix for a value the platform can
+     * still report rather than one already observed.
+     */
+    private static String withTimestampPrecision(String sqlType, Integer scale) {
+        if (scale == null || scale < 0) {
+            return sqlType;
+        }
+        return sqlType + "(" + scale + ")";
     }
 
     /**
@@ -1460,12 +1531,24 @@ public final class Db2Agent extends AbstractJdbcAgent {
         if (!KNOWN_DEFAULT_CODES.contains(code)) {
             return null;
         }
-        if (value.trim().isEmpty() && !isTextual(type.sqlType())) {
-            // A blank is not a literal for these types: a TIMESTMP default of
-            // '' or ' ' fails with SQLCODE -180, and a numeric one is
-            // meaningless. An empty DEFAULTVALUE therefore means the column has
-            // no default to render. Without this a TIMESTMP column came out as
-            // DEFAULT '' and the generated DDL did not run.
+        boolean generatedCode = GENERATED_DEFAULT_CODES.contains(code);
+        if (value.trim().isEmpty() && (generatedCode || !isTextual(type.sqlType()))) {
+            // Two different cases end up here, and both mean "no literal to
+            // render":
+            //
+            // - A generated code (A/B/D/E/F/I/J/K/L/Q/R/X/d). Its DEFAULTVALUE is
+            //   blank on this platform - all 640 such columns in a live catalog
+            //   are - because the value comes from the type, not from the column.
+            //   Exempting character types here let those columns through to the
+            //   quoting branch and emit DEFAULT '', which 134 CHAR/VARCHAR columns
+            //   then carried even though they have no default at all.
+            // - A constant code with a blank value on a non-character type, where
+            //   the blank cannot be a literal: a TIMESTMP DEFAULT '' fails with
+            //   SQLCODE -180, and a numeric one is meaningless.
+            //
+            // A blank constant on a character type is real data and is kept: the
+            // live catalog reports 175 such columns as code '1' with a single
+            // space, which is a valid CHAR default.
             return null;
         }
         if (needsQuotedDefault(type.sqlType())) {

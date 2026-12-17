@@ -14450,7 +14450,15 @@ where
     }
 
     if *target_db_type == DatabaseType::Db2 {
-        let sql = db2::generated_columns_sql(&request.target_schema, &target_table, &write_col_names);
+        // z/OS keeps the same information in SYSIBM.SYSCOLUMNS, which has neither
+        // SYSCAT's view nor its column names; see generated_columns_sql.
+        let target_is_zos = {
+            let configs = state.configs.read().await;
+            configs
+                .get(&request.target_connection_id)
+                .is_some_and(|config| db2::is_zos_profile(&config.db_type, config.driver_profile.as_deref()))
+        };
+        let sql = db2::generated_columns_sql(&request.target_schema, &target_table, &write_col_names, target_is_zos);
         let generated_columns = execute_on_pool(state, target_pool_key, &sql)
             .await
             .map_err(|error| format!("Failed to inspect DB2 generated columns before transfer: {error}"))?;

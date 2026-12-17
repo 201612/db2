@@ -2,12 +2,14 @@ package com.dbx.agent.db2;
 
 import com.dbx.agent.ColumnInfo;
 import com.dbx.agent.ConnectParams;
+import com.dbx.agent.ConstraintInfo;
 import com.dbx.agent.ForeignKeyInfo;
 import com.dbx.agent.IndexInfo;
 import com.dbx.agent.MetadataListConstraints;
 import com.dbx.agent.ObjectInfo;
 import com.dbx.agent.ObjectSource;
 import com.dbx.agent.TableInfo;
+import com.dbx.agent.TriggerInfo;
 import com.dbx.agent.test.TestSupport;
 import org.junit.jupiter.api.Test;
 
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -213,6 +216,56 @@ class Db2ZosCatalogTest {
         assertFalse(sql.contains("SYSCAT.ROUTINES"), sql);
     }
 
+    /**
+     * SUBSTR pads the value with blanks up to the requested length on z/OS, so
+     * every procedure source used to come back as exactly 32704 characters with
+     * the definition followed by blanks. The mock result set cannot reproduce
+     * that padding - it returns whatever the test hands it - so the only thing
+     * this level can pin is that the statement trims at all. A live catalog is
+     * what proves the effect: REGSP reads back as 32704 characters before and
+     * 973 after.
+     */
+    @Test
+    void zosRoutineSourceTrimsTheBlankPaddingSubstrAdds() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(row("TEXT", "BEGIN SELECT 1 FROM SYSIBM.SYSDUMMY1; END"))));
+
+        agent.getObjectSource("APP", "MY_PROC", "PROCEDURE");
+
+        String sql = captured.get(0);
+        assertTrue(sql.contains("RTRIM(CAST(SUBSTR(TEXT,1,32704) AS VARCHAR(32704)))"), sql);
+        // RTRIM has to wrap the CAST, not the LOB: SYSIBM.SYSROUTINES.TEXT is a
+        // LOB on z/OS and RTRIM(TEXT) itself fails with SQLCODE -171.
+        assertFalse(sql.contains("RTRIM(TEXT)"), sql);
+    }
+
+    /**
+     * SYSIBM.SYSROUTINES holds functions and procedures in one table, so
+     * SCHEMA/NAME alone can return a function when a procedure was opened. In a
+     * live catalog 17 names are overloaded and SYSTOOLS.REG_MATCHES has two
+     * functions whose sources differ (485 and 523 bytes), so which one answered
+     * decided what the user saw.
+     */
+    @Test
+    void zosRoutineSourceNarrowsToTheRoutineKindThatWasOpened() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(row("TEXT", "BEGIN END"))));
+
+        agent.getObjectSource("APP", "MY_PROC", "PROCEDURE");
+
+        String sql = captured.get(0);
+        assertTrue(sql.contains("ROUTINETYPE = ?"), sql);
+        // A routine whose TEXT is null must not win over one that carries the
+        // source: 206 of 209 procedures have TEXT.
+        assertTrue(sql.contains("ORDER BY CASE WHEN TEXT IS NULL THEN 1 ELSE 0 END"), sql);
+    }
+
     @Test
     void zosConstrainedTableListingFiltersInMemoryInsteadOfQueryingSyscat() {
         Db2Agent agent = new Db2Agent();
@@ -363,9 +416,12 @@ class Db2ZosCatalogTest {
         // The parent is identified by schema and name. Resolving by name alone and
         // picking one owner with MIN(TBCREATOR) matched 4 real foreign keys to a
         // different table, whose primary key has other columns in those positions.
-        assertTrue(sql.contains("I.TBCREATOR = R.REFTBCREATOR"), sql);
+        // The scope is carried by the grouped index pick (P), which the index join
+        // then follows, so both the aggregate and the join stay inside one parent.
+        assertTrue(sql.contains("P.TBCREATOR = R.REFTBCREATOR"), sql);
+        assertTrue(sql.contains("P.TBNAME = R.REFTBNAME"), sql);
+        assertTrue(sql.contains("I.TBCREATOR = P.TBCREATOR"), sql);
         assertFalse(sql.contains("MIN(TBCREATOR)"), sql);
-        assertFalse(sql.contains("GROUP BY TBNAME"), sql);
         // A single round trip: the previous version issued one query per relationship.
         assertEquals(1, captured.size());
     }
@@ -730,6 +786,210 @@ class Db2ZosCatalogTest {
             };
             assertEquals(expectedUnique, index.getIs_unique(), index.getName());
         }
+    }
+
+    /**
+     * list_constraints reads SYSIBM.SYSTABCONST and SYSIBM.SYSCHECKS on z/OS,
+     * neither of which exists under SYSCAT. Nothing tested this before: the method
+     * was new and the front end never called it, because the capability flag
+     * stayed off, so a broken statement had no way to surface.
+     */
+    @Test
+    void zosConstraintsReadSystabconstAndSyschecks() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(
+                row("CONSTNAME", "PK_ITEM", "TYPE", "P", "COLNAME", "ID", "COLSEQ", 1),
+                row("CONSTNAME", "UQ_ITEM", "TYPE", "U", "COLNAME", "CODE", "COLSEQ", 1)),
+            rows(row("CHECKNAME", "CK_ITEM", "CHECKCONDITION", "PRICE > 0"))));
+
+        List<ConstraintInfo> constraints = agent.listConstraints("APP", "ITEM");
+
+        assertEquals(3, constraints.size());
+        assertEquals("PRIMARY KEY", constraints.get(0).constraint_type());
+        assertEquals(List.of("ID"), constraints.get(0).columns());
+        assertEquals("UNIQUE", constraints.get(1).constraint_type());
+        assertEquals(List.of("CODE"), constraints.get(1).columns());
+        // CHECK constraints have no SYSTABCONST row and live only in SYSCHECKS.
+        assertEquals("CHECK", constraints.get(2).constraint_type());
+        assertEquals("PRICE > 0", constraints.get(2).definition());
+        for (String sql : captured) {
+            assertFalse(sql.contains("SYSCAT"), sql);
+        }
+        assertTrue(captured.get(0).contains("SYSIBM.SYSTABCONST"), captured.get(0));
+        assertTrue(captured.get(1).contains("SYSIBM.SYSCHECKS"), captured.get(1));
+    }
+
+    /**
+     * The LUW catalog has no constraint listing, so the capability must stay off
+     * there. The front end now enables it from the driver profile, and this is the
+     * method that makes that safe: without the guard, turning the flag on would
+     * fail the structure tab of every LUW connection.
+     */
+    @Test
+    void luwConstraintsStayUnsupportedSoTheCapabilityCanBeProfileScoped() {
+        Db2Agent agent = new Db2Agent();
+        assertThrows(UnsupportedOperationException.class, () -> agent.listConstraints("APP", "ITEM"));
+    }
+
+    /**
+     * z/OS keeps the comment in SYSIBM.SYSTABLES.REMARKS; a SYSCAT query there is
+     * -204 and the caller swallows it, which is how table DDL silently lost its
+     * comment.
+     */
+    @Test
+    void zosTableCommentReadsSysibmSystables() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(row("REMARKS", "Order header"))));
+
+        String comment = agent.getTableComment("APP", "ITEM");
+
+        assertEquals("Order header", comment);
+        String sql = captured.get(0);
+        assertFalse(sql.contains("SYSCAT"), sql);
+        assertTrue(sql.contains("SYSIBM.SYSTABLES"), sql);
+        assertTrue(sql.contains("CREATOR = ?"), sql);
+    }
+
+    /**
+     * Triggers are in SYSIBM.SYSTRIGGERS on z/OS and the schema column there is
+     * TBOWNER; TBCREATOR raises -206. Nothing pinned that split before.
+     */
+    @Test
+    void zosTriggersReadSystriggersThroughTbowner() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(row("NAME", "TRG_AUDIT", "TRIGEVENT", "I", "TRIGTIME", "A"))));
+
+        List<TriggerInfo> triggers = agent.listTriggers("APP", "ITEM");
+
+        assertEquals(1, triggers.size());
+        assertEquals("TRG_AUDIT", triggers.get(0).getName());
+        String sql = captured.get(0);
+        assertTrue(sql.contains("SYSIBM.SYSTRIGGERS"), sql);
+        assertTrue(sql.contains("TBOWNER = ?"), sql);
+        assertFalse(sql.contains("TBCREATOR"), "z/OS reports -206 for TBCREATOR on SYSTRIGGERS");
+    }
+
+    /**
+     * The LUW reader joins four EXPLAIN_* tables that do not exist on z/OS; a live
+     * catalog matches 0 rows for EXPLAIN_INSTANCE. z/OS uses per-user PLAN_TABLE
+     * objects instead, so the honest answer is a clear error rather than a -204
+     * from a query the user cannot interpret.
+     */
+    @Test
+    void zosExplainReportsUnsupportedInsteadOfQueryingLuwExplainTables() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured, rows()));
+
+        UnsupportedOperationException error = assertThrows(UnsupportedOperationException.class,
+            () -> agent.getExplainInfo("SELECT 1 FROM SYSIBM.SYSDUMMY1", "DSN4", "APP", 9, "explain"));
+
+        assertTrue(error.getMessage().contains("z/OS"), error.getMessage());
+        assertTrue(error.getMessage().contains("PLAN_TABLE"), error.getMessage());
+        // It must refuse before touching the connection: no EXPLAIN_* query and no
+        // EXPLAIN PLAN statement should have been prepared.
+        assertTrue(captured.isEmpty(), captured.toString());
+    }
+
+    /**
+     * A generated code over a character column has no default at all, but the
+     * quoting branch used to catch it and emit DEFAULT ''. A live catalog has 134
+     * such columns (118 VARCHAR, 16 CHAR), all with a blank DEFAULTVALUE, so every
+     * one of their generated DDL statements carried a default the column does not
+     * have. The blank is only real data for a constant code, which
+     * {@link #zosBlankValueIsAbsentForNonCharacterTypes} covers.
+     */
+    @Test
+    void zosGeneratedCodeOverACharacterColumnHasNoDefault() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(),
+            rows(
+                row("NAME", "CRDT_BY", "TYPENAME", "CHAR", "NULLS", "Y",
+                    "DEFAULT", "", "DEFAULT_SOURCE", "B",
+                    "LENGTH", 8, "SCALE", 0, "REMARKS", ""),
+                row("NAME", "VENDOR_INVOICE_NBR", "TYPENAME", "VARCHAR", "NULLS", "Y",
+                    "DEFAULT", "", "DEFAULT_SOURCE", "B",
+                    "LENGTH", 20, "SCALE", 0, "REMARKS", ""))));
+
+        List<ColumnInfo> columns = agent.getColumns("APP", "ITEM");
+
+        assertNull(columns.get(0).getColumn_default(), "a generated CHAR default must not become ''");
+        assertNull(columns.get(1).getColumn_default(), "a generated VARCHAR default must not become ''");
+    }
+
+    /**
+     * For a timestamp the single argument is the fractional-seconds precision, so
+     * zero is a value and must be kept. withPrecision drops a non-positive scale -
+     * right for DECIMAL, wrong here - which rendered TIMESTAMP(0) as a bare
+     * TIMESTAMP, and DB2 defaults that to 6 digits, silently widening the column.
+     *
+     * <p>No live column has scale 0 today (9220 at 6, 276 at 12, 1 at 10), so this
+     * pins a value the platform can report rather than one already seen.
+     */
+    @Test
+    void zosTimestampKeepsAZeroPrecisionInsteadOfDefaultingToSix() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured,
+            rows(),
+            rows(
+                row("NAME", "NO_FRACTION", "TYPENAME", "TIMESTMP", "NULLS", "Y",
+                    "DEFAULT", "", "DEFAULT_SOURCE", "N",
+                    "LENGTH", 7, "SCALE", 0, "LENGTH2", 0, "REMARKS", ""),
+                row("NAME", "SIX_DIGITS", "TYPENAME", "TIMESTMP", "NULLS", "Y",
+                    "DEFAULT", "", "DEFAULT_SOURCE", "N",
+                    "LENGTH", 10, "SCALE", 6, "LENGTH2", 0, "REMARKS", ""))));
+
+        List<ColumnInfo> columns = agent.getColumns("APP", "ITEM");
+
+        assertEquals("TIMESTAMP(0)", columns.get(0).getData_type(),
+            "scale 0 is a real precision for a timestamp, not an absent argument");
+        assertEquals("TIMESTAMP(6)", columns.get(1).getData_type());
+    }
+
+    /**
+     * UNIQUERULE 'P' means "unique with no nullable key", not "the declared primary
+     * key", so a parent table can carry more than one. A plain join on that rule
+     * then matches every one of them and multiplies each FK row, pairing a
+     * referencing column with an unrelated column of a different index. A live
+     * catalog has no such parent (0 tables), so this pins the deterministic pick
+     * rather than a failure already observed.
+     *
+     * <p>The pick must be a grouped derived table rather than a correlated
+     * subquery in the ON clause: z/OS rejects the latter with SQLCODE -338.
+     */
+    @Test
+    void zosForeignKeyPickIsDeterministicWhenAParentHasSeveralPrimaryIndexes() {
+        Db2Agent agent = new Db2Agent();
+        zosCatalog(agent);
+        List<String> captured = new ArrayList<>();
+        TestSupport.setPrivateConnection(agent, sequentialPreparedConnection(captured, rows()));
+
+        agent.listForeignKeys("APP", "ITEM");
+
+        String sql = captured.get(0);
+        // One index name per parent, resolved inside the parent's own creator/table
+        // scope - index names are only unique within a creator.
+        assertTrue(sql.contains("MIN(NAME) AS IXNAME FROM SYSIBM.SYSINDEXES"), sql);
+        assertTrue(sql.contains("GROUP BY TBCREATOR, TBNAME"), sql);
+        assertTrue(sql.contains("P.TBCREATOR = R.REFTBCREATOR"), sql);
+        assertTrue(sql.contains("P.TBNAME = R.REFTBNAME"), sql);
+        // A correlated subquery here fails on z/OS with SQLCODE -338.
+        assertFalse(sql.contains("(SELECT MIN(I2.NAME)"), sql);
     }
 
     private static void zosCatalog(Db2Agent agent) {

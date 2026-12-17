@@ -109,9 +109,31 @@ pub(super) fn validate_request(request: &TransferRequest) -> Result<(), String> 
     Ok(())
 }
 
-pub(super) fn generated_columns_sql(schema: &str, table: &str, columns: &[String]) -> String {
+/// Whether a DB2 connection reads the z/OS base tables instead of the LUW
+/// `SYSCAT` views.
+///
+/// This is the same explicit signal the agent uses (`driver_profile=db2-zos`),
+/// not a probe: `SYSIBM.SYSTABLES` exists on both platforms, so the only
+/// reliable way to tell them apart is what the connection declared.
+pub(super) fn is_zos_profile(db_type: &DatabaseType, driver_profile: Option<&str>) -> bool {
+    *db_type == DatabaseType::Db2
+        && driver_profile.is_some_and(|profile| profile.trim().eq_ignore_ascii_case("db2-zos"))
+}
+
+pub(super) fn generated_columns_sql(schema: &str, table: &str, columns: &[String], zos: bool) -> String {
     let schema = if schema.trim().is_empty() { "CURRENT SCHEMA".to_string() } else { quote_string_literal(schema) };
     let columns = columns.iter().map(|column| quote_string_literal(column)).collect::<Vec<_>>().join(", ");
+    // z/OS has no SYSCAT.COLUMNS (-204) and names the columns differently: the
+    // schema is TBCREATOR, the column is NAME, and GENERATED does not exist.
+    // GENERATED_ATTR carries the equivalent for the value this query needs:
+    // 'A' means the value is always generated, which is the case a transfer
+    // cannot write. 'D' is BY DEFAULT and stays writable, so it is not matched.
+    if zos {
+        return format!(
+            "SELECT NAME FROM SYSIBM.SYSCOLUMNS WHERE TBCREATOR = {schema} AND TBNAME = {} AND GENERATED_ATTR = 'A' AND NAME IN ({columns})",
+            quote_string_literal(table)
+        );
+    }
     format!(
         "SELECT COLNAME FROM SYSCAT.COLUMNS WHERE TABSCHEMA = {schema} AND TABNAME = {} AND GENERATED = 'A' AND COLNAME IN ({columns})",
         quote_string_literal(table)

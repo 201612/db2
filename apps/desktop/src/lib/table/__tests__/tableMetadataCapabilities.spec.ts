@@ -63,6 +63,21 @@ describe("tableMetadataCapabilities", () => {
     expect(getTableMetadataCapabilities(undefined).partitions).toBe(false);
   });
 
+  it("exposes constrained metadata for DB2 only on the z/OS profile", () => {
+    // Db2Agent.listConstraints throws for the LUW catalog, so enabling it by
+    // db_type alone would break every LUW connection's structure tab.
+    expect(getTableMetadataCapabilities("db2").constraints).toBe(false);
+    expect(getTableMetadataCapabilities("db2", { driverProfile: "db2" }).constraints).toBe(false);
+    expect(getTableMetadataCapabilities("db2", { driverProfile: undefined }).constraints).toBe(false);
+    expect(getTableMetadataCapabilities("db2", { driverProfile: "db2-zos" }).constraints).toBe(true);
+    expect(getTableMetadataCapabilities("db2", { driverProfile: "  DB2-ZOS  " }).constraints).toBe(true);
+    // A profile string on another engine must not switch DB2 behaviour on.
+    expect(getTableMetadataCapabilities("postgres", { driverProfile: "db2-zos" }).constraints).toBe(true);
+    expect(getTableMetadataCapabilities("mysql", { driverProfile: "db2-zos" }).constraints).toBe(false);
+    // Exact JDBC keeps its veto over every facet it cannot honour.
+    expect(getTableMetadataCapabilities("db2", { connectionType: "jdbc", exactIdentity: true, driverProfile: "db2-zos" }).constraints).toBe(false);
+  });
+
   it("exposes the Doris partition/bucket layout tab without enabling PG partitions", () => {
     const doris = getTableMetadataCapabilities("doris");
     expect(doris.layout).toBe(true);

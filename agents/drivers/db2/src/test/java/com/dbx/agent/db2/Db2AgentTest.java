@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -326,6 +327,68 @@ class Db2AgentTest extends JdbcFakeExecutionBehaviorTest {
         assertEquals("VARCHAR(32)", columns.get(0).getData_type());
         assertNull(columns.get(0).getComment());
     }
+
+    /**
+     * The z/OS work touched helpers that sit next to the LUW path, so this pins
+     * what LUW must keep doing: read SYSCAT.COLUMNS, format the type with
+     * formatDataType (not zosType), and pass DEFAULT through as the value rather
+     * than treating it as a source code.
+     *
+     * <p>Concretely, a LUW TIMESTMP must stay unparameterised - zosType would now
+     * render TIMESTAMP(6) - and a LUW DECIMAL with scale 0 must keep DECIMAL(n).
+     */
+    @Test
+    void luwColumnListingKeepsItsOwnTypeAndDefaultHandling() {
+        Db2Agent agent = new Db2Agent();
+        AtomicReference<String> columnSql = new AtomicReference<>();
+        AtomicInteger nextStatement = new AtomicInteger();
+        ResultSet empty = rows();
+        ResultSet columnRows = rows(
+            row("COLNAME", "LOAD_TS", "TYPENAME", "TIMESTAMP", "NULLS", "Y",
+                "DEFAULT", null, "LENGTH", 10, "SCALE", 6, "REMARKS", ""),
+            row("COLNAME", "AMOUNT", "TYPENAME", "DECIMAL", "NULLS", "N",
+                "DEFAULT", "0", "LENGTH", 11, "SCALE", 0, "REMARKS", ""));
+        TestSupport.setPrivateConnection(agent, proxy(Connection.class, new MethodHandler() {
+            @Override
+            public Object handle(Method method, Object[] args) {
+                if ("prepareStatement".equals(method.getName())) {
+                    String sql = String.valueOf(args[0]);
+                    // getColumns prepares the primary-key query first, then the
+                    // column query; the column one is the one that mentions COLNAME.
+                    if (sql.contains("COLNAME")) {
+                        columnSql.set(sql);
+                    }
+                    int index = Math.min(nextStatement.getAndIncrement(), 1);
+                    return preparedStatementReturning(index == 0 ? empty : columnRows);
+                }
+                if ("isClosed".equals(method.getName())) {
+                    return false;
+                }
+                return defaultValue(method.getReturnType());
+            }
+        }));
+
+        List<ColumnInfo> columns = agent.getColumns("APP", "ITEM");
+
+        String sql = columnSql.get();
+        assertNotNull(sql, "the column query was never prepared");
+        assertTrue(sql.contains("FROM SYSCAT.COLUMNS"), sql);
+        assertFalse(sql.contains("SYSIBM.SYSCOLUMNS"), sql);
+        // LUW reports the value in DEFAULT, so it must not be aliased to a source code.
+        assertFalse(sql.contains("DEFAULTVALUE AS DEFAULT"), sql);
+        assertFalse(sql.contains("DEFAULT_SOURCE"), sql);
+
+        // formatDataType leaves TIMESTAMP alone; zosType would add (6).
+        assertEquals("TIMESTAMP", columns.get(0).getData_type());
+        // formatDataType also drops a scale-0 precision (it requires scale > 0 to
+        // print either argument). That is pre-existing LUW behaviour, not something
+        // the z/OS work changed - zosType would have produced DECIMAL(11) - so this
+        // pins what LUW actually does today.
+        assertEquals("DECIMAL", columns.get(1).getData_type());
+        // LUW DEFAULT is the literal itself, not a code that needs decoding.
+        assertEquals("0", columns.get(1).getColumn_default());
+    }
+
 
     @Test
     void tableListingPropagatesUnrelatedMetadataErrors() {

@@ -180,8 +180,15 @@ const capabilityByType: Partial<Record<DatabaseType, Partial<TableMetadataCapabi
   },
 };
 
-export function getTableMetadataCapabilities(dbType?: DatabaseType, context?: { connectionType?: DatabaseType; exactIdentity?: boolean }): TableMetadataCapabilities {
+export function getTableMetadataCapabilities(dbType?: DatabaseType, context?: { connectionType?: DatabaseType; exactIdentity?: boolean; driverProfile?: string }): TableMetadataCapabilities {
   const capabilities = { ...defaultCapabilities, ...(dbType ? capabilityByType[dbType] : undefined) };
+  // DB2 only implements list_constraints on z/OS: Db2Agent.listConstraints throws
+  // UnsupportedOperationException for the LUW catalog, so enabling it per db_type
+  // would break every LUW connection's structure tab. Gate it on the profile the
+  // connection actually declared, which is also what the agent branches on.
+  if (dbType === "db2" && context?.driverProfile?.trim().toLowerCase() === "db2-zos") {
+    capabilities.constraints = true;
+  }
   // Exact JDBC currently implements columns, indexes and DDL only. Do not offer
   // metadata tabs whose requests cannot preserve the selected raw identity.
   if (context?.exactIdentity && context.connectionType === "jdbc") {

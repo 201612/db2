@@ -1,7 +1,6 @@
 package com.dbx.agent.db2;
 
 import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
 import java.nio.charset.spi.CharsetProvider;
 import java.util.Collections;
@@ -58,22 +57,43 @@ import java.util.Map;
  */
 public final class Cp836CharsetProvider extends CharsetProvider {
 
+    /** Resolved once, so every alias shares the same table and no lookup repeats. */
+    private static final Charset CP836 = resolveDelegate();
+
     /**
      * The charset that decodes 836 data. IBM935 is the real table; the rest are
      * an ordered fallback for a runtime without the {@code jdk.charsets}
      * module, tried widest-coverage first.
+     *
+     * <p>There is deliberately no last-resort guess. IBM037 is not a safe floor:
+     * it ships in {@code jdk.charsets} too, so a JRE trimmed of that module loses
+     * every candidate at once, and decoding EBCDIC bytes as Latin-1 would turn
+     * 0xC1 ('A') into 'Á' while still looking like a successful read. Failing the
+     * lookup instead surfaces the real cause - the module is missing - rather
+     * than silently corrupting every character the catalog returns.
+     *
+     * <p>The bundled Temurin JRE ships the module, so this arm is unreachable in
+     * the shipped agent; {@code Cp836CharsetProviderTest} pins that down so a
+     * future repackaging cannot quietly drop it.
      */
-    private static final Charset CP836 = resolveDelegate();
-
     private static Charset resolveDelegate() {
-        for (String candidate : new String[] {"x-IBM935", "IBM935", "x-IBM939", "IBM037"}) {
+        // The first name of each pair is the JDK's canonical one and the second its
+        // alias; the previous chain listed "x-IBM037", which the JDK does not have -
+        // probed on Temurin 21, where only IBM037 / IBM-037 / cp037 resolve.
+        for (String candidate : new String[] {"x-IBM935", "IBM935", "x-IBM939", "IBM939", "IBM037", "IBM-037"}) {
             try {
                 return Charset.forName(candidate);
             } catch (UnsupportedCharsetException ignored) {
-                // Try the next one; IBM037 always exists.
+                // Try the next one.
             }
         }
-        return StandardCharsets.ISO_8859_1;
+        UnsupportedCharsetException missing = new UnsupportedCharsetException("Cp836");
+        missing.initCause(new UnsupportedOperationException(
+            "No EBCDIC charset is available: the jdk.charsets module is missing from this runtime, "
+                + "so DB2 z/OS CCSID 836 columns cannot be decoded. Refusing to substitute a "
+                + "single-byte Western page, which would corrupt the data instead of reporting it."
+        ));
+        throw missing;
     }
 
     private static final Map<String, Charset> BY_NAME = names();

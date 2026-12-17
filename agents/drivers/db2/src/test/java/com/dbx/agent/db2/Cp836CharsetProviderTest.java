@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.Charset;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -104,6 +105,27 @@ class Cp836CharsetProviderTest {
     @Test
     void theProviderAdvertisesTheCharsetItOwns() {
         assertTrue(new Cp836CharsetProvider().charsets().hasNext());
+    }
+
+    /**
+     * Every EBCDIC candidate the fallback chain can use lives in the
+     * {@code jdk.charsets} module, IBM037 included - so a JRE trimmed of that
+     * module loses them all at once instead of degrading to a single-byte page.
+     * The provider now throws in that case rather than decoding EBCDIC as Latin-1
+     * and returning mojibake that looks like a successful read; this pins that the
+     * runtime the agent actually ships with always has the real table, so the
+     * throw stays unreachable.
+     */
+    @Test
+    void theRuntimeShipsTheEbcicTablesTheFallbackChainReliesOn() {
+        // Canonical names as the JDK spells them. "x-IBM037" is deliberately absent:
+        // it does not exist on Temurin 21 (only IBM037 / IBM-037 / cp037 do), which
+        // the previous chain assumed it did.
+        for (String name : new String[] {"x-IBM935", "IBM935", "x-IBM939", "IBM939", "IBM037", "IBM-037"}) {
+            assertDoesNotThrow(() -> Charset.forName(name),
+                name + " is missing: the jdk.charsets module was trimmed from the runtime, so CP836 "
+                    + "lookups will now fail instead of returning corrupted text");
+        }
     }
 
     /**

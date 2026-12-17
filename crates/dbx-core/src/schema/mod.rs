@@ -15597,106 +15597,27 @@ async fn append_db2_comments_to_ddl(
     ddl: &str,
     timeout_duration: Option<Duration>,
 ) -> Result<String, String> {
-    let table_comment = db2_table_comment(client, database, schema, table, timeout_duration).await;
-    let column_comments = db2_column_comments(client, database, schema, table, timeout_duration).await;
-    let mut columns =
+    // Both comments come from the agent, which already branches on the platform:
+    // `Db2Agent.getTableComment` reads SYSIBM.SYSTABLES.REMARKS on z/OS and
+    // SYSCAT.TABLES.REMARKS on LUW, and `getColumns` selects REMARKS on both.
+    //
+    // This used to issue two `SYSCAT` queries from here. On z/OS neither table
+    // exists (-204), so the table comment was silently dropped by the caller's
+    // debug-level fallback. Routing through the agent also makes Rust stop
+    // carrying DB2 catalog SQL: the platform decision now lives in exactly one
+    // place, the one that also holds the profile.
+    let table_comment = client
+        .get_table_comment::<Option<String>>(database, schema, table, timeout_duration)
+        .await
+        .ok()
+        .flatten()
+        .map(|comment| comment.trim().to_string())
+        .filter(|comment| !comment.is_empty() && !comment.eq_ignore_ascii_case("null"));
+    // Column comments arrive on the ColumnInfo this call returns, so there is no
+    // second query to run.
+    let columns =
         client.get_columns::<Vec<db::ColumnInfo>>(database, schema, table, timeout_duration).await.unwrap_or_default();
-    if !column_comments.is_empty() {
-        for column in &mut columns {
-            if column.comment.as_deref().is_none_or(|c| c.trim().is_empty() || c.trim().eq_ignore_ascii_case("null")) {
-                if let Some(remark) = column_comments.get(&column.name.to_uppercase()) {
-                    column.comment = Some(remark.clone());
-                }
-            }
-        }
-    }
     Ok(append_oracle_comments_to_ddl(ddl, schema, table, table_comment.as_deref(), &columns))
-}
-
-async fn db2_table_comment(
-    client: &mut db::agent_driver::AgentDriverClient,
-    database: &str,
-    schema: &str,
-    table: &str,
-    timeout_duration: Option<Duration>,
-) -> Option<String> {
-    // 优先使用原始值查询，支持 quoted/mixed-case 对象；如果查不到再 fallback 到大写
-    for (schema_name, table_name) in
-        [(schema.trim(), table.trim()), (&schema.trim().to_uppercase(), &table.trim().to_uppercase())]
-    {
-        let schema_filter = if schema_name.is_empty() { "CURRENT SCHEMA".to_string() } else { sql_string(schema_name) };
-        let sql = format!(
-            "SELECT REMARKS FROM SYSCAT.TABLES WHERE TABSCHEMA = {} AND TABNAME = {} AND REMARKS IS NOT NULL",
-            schema_filter,
-            sql_string(table_name),
-        );
-        if let Ok(result) = client
-            .execute_query_with_timeout::<db::QueryResult>(
-                agent_execute_query_params(
-                    &sql,
-                    if database.is_empty() { None } else { Some(database) },
-                    if schema.is_empty() { None } else { Some(schema) },
-                    QueryExecutionOptions { max_rows: Some(1), ..Default::default() },
-                ),
-                timeout_duration,
-            )
-            .await
-        {
-            if let Some(comment) =
-                result.rows.first().and_then(|row| row.first()).and_then(|v| v.as_str()).map(|s| s.to_string())
-            {
-                return Some(comment);
-            }
-        }
-    }
-    None
-}
-
-async fn db2_column_comments(
-    client: &mut db::agent_driver::AgentDriverClient,
-    database: &str,
-    schema: &str,
-    table: &str,
-    timeout_duration: Option<Duration>,
-) -> HashMap<String, String> {
-    // 优先使用原始值查询，支持 quoted/mixed-case 对象；如果查不到再 fallback 到大写
-    let mut comments = HashMap::new();
-    for (schema_name, table_name) in
-        [(schema.trim(), table.trim()), (&schema.trim().to_uppercase(), &table.trim().to_uppercase())]
-    {
-        let schema_filter = if schema_name.is_empty() { "CURRENT SCHEMA".to_string() } else { sql_string(schema_name) };
-        let sql = format!(
-            "SELECT COLNAME, REMARKS FROM SYSCAT.COLUMNS WHERE TABSCHEMA = {} AND TABNAME = {} AND REMARKS IS NOT NULL",
-            schema_filter,
-            sql_string(table_name),
-        );
-        let result = match client
-            .execute_query_with_timeout::<db::QueryResult>(
-                agent_execute_query_params(
-                    &sql,
-                    if database.is_empty() { None } else { Some(database) },
-                    if schema.is_empty() { None } else { Some(schema) },
-                    QueryExecutionOptions { ..Default::default() },
-                ),
-                timeout_duration,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => continue,
-        };
-        for row in &result.rows {
-            let col_name = row.first().and_then(|v| v.as_str()).unwrap_or("").trim();
-            let remark = row.get(1).and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !col_name.is_empty() && !remark.is_empty() {
-                comments.entry(col_name.to_uppercase()).or_insert_with(|| remark.to_string());
-            }
-        }
-        if !comments.is_empty() {
-            break;
-        }
-    }
-    comments
 }
 
 fn postgres_view_source_uses_isolated_search_path(database_type: Option<&DatabaseType>) -> bool {

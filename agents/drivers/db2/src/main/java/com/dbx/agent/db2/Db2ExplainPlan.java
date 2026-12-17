@@ -42,6 +42,33 @@ final class Db2ExplainPlan {
         }
     }
 
+    /**
+     * Reads a plan on z/OS, where the LUW explain tables do not exist.
+     *
+     * <p>This deliberately refuses instead of translating the query. The LUW
+     * reader joins EXPLAIN_INSTANCE/EXPLAIN_OPERATOR/EXPLAIN_STREAM/
+     * EXPLAIN_PREDICATE, and a live z/OS catalog has none of them:
+     * {@code NAME='EXPLAIN_INSTANCE'} matches 0 rows in SYSIBM.SYSTABLES. z/OS
+     * instead writes PLAN_TABLE / DSN_STATEMNT_TABLE / DSN_PREDICAT_TABLE, a
+     * different schema with different keys (QUERYNO, QBLOCKNO, PLANNO, METHOD,
+     * TNAME, ACCESSTYPE, MATCHCOLS...) and a different lifecycle: the tables are
+     * per-user objects the DBA has to create, and {@code CURRENT EXPLAIN MODE}
+     * has to be on. Running the LUW statement there fails with SQLCODE -204 on the
+     * first lookup, and even a bare {@code EXPLAIN PLAN SET QUERYNO = ... FOR}
+     * fails with -219 (PLAN_TABLE does not exist) until those objects are built.
+     *
+     * <p>Reporting that plainly is better than surfacing -204 or -219 as if the
+     * statement were at fault, and it is honest: reading those tables is a
+     * separate piece of work, not a table-name swap.
+     */
+    static String unsupportedOnZos() {
+        throw new UnsupportedOperationException(
+            "Execution plans are not available for DB2 z/OS: it stores plans in PLAN_TABLE and "
+                + "DSN_STATEMNT_TABLE, which a DBA has to create per user and enable with CURRENT EXPLAIN MODE. "
+                + "Use EXPLAIN PLAN directly, or read those tables once they exist."
+        );
+    }
+
     private static String readPlan(Connection connection, String source, String schema, int timeoutSecs,
         JdbcExecutor executor, JdbcExecutor.NativeOperation operation) throws SQLException {
         String originalSchema = null;

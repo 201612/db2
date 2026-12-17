@@ -15292,7 +15292,7 @@ function setCellDetailPanelLayout(nextLayout: typeof cellDetailPanelLayout.value
   });
 }
 
-const tableMetadataCapabilities = computed(() => getTableMetadataCapabilities(resolvedDatabaseType.value));
+const tableMetadataCapabilities = computed(() => getTableMetadataCapabilities(resolvedDatabaseType.value, { driverProfile: resolvedConnectionConfig.value?.driver_profile }));
 const tableStructureDatabase = computed(() => props.tableMeta?.database ?? props.database);
 const canOpenTableStructureEditor = computed(() => !!props.connectionId && hasTableStructureDatabaseContext(resolvedDatabaseType.value, tableStructureDatabase.value, props.tableMeta?.schema) && !!props.tableMeta?.tableName && supportsTableStructureEditing(resolvedDatabaseType.value));
 const tableInfoToolbarCapability = computed<DataGridToolbarActionCapability>(() => ({
